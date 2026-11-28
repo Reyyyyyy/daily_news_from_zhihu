@@ -101,6 +101,8 @@ const res = await fetch(`${BASE}/chat/completions`, {
     ],
     temperature: 0.4,
     max_tokens: 2500,
+    // 关掉思考模式：这类摘要任务不需要长链推理，开着会多花 10 倍左右输出 token
+    thinking: { type: 'disabled' },
   }),
 });
 
@@ -121,6 +123,11 @@ let digest = (data?.choices?.[0]?.message?.content || '').trim();
 if (!digest) {
   console.error('模型没有返回内容');
   process.exit(1);
+}
+if (data.usage) {
+  console.log(
+    `tokens: 输入 ${data.usage.prompt_tokens} / 输出 ${data.usage.completion_tokens} / 合计 ${data.usage.total_tokens}`
+  );
 }
 if (!digest.startsWith('#')) digest = `# 知乎热榜早报 · ${dateCN}\n\n${digest}`;
 
