@@ -2,8 +2,10 @@ name: 知乎热榜日报
 
 on:
   schedule:
-    # 23:50 UTC = 07:50 北京时间；预留 GitHub 定时任务的排队延迟
+    # 北京时间 07:50 / 08:20 / 08:50，多档兜底；当天已生成则自动跳过，不会重复推送
     - cron: '50 23 * * *'
+    - cron: '20 0 * * *'
+    - cron: '50 0 * * *'
   workflow_dispatch:
 
 permissions:
@@ -31,13 +33,29 @@ jobs:
         with:
           node-version: '20'
 
+      - name: 检查今天是否已经生成过
+        id: check
+        run: |
+          DATE=$(date +%F)
+          echo "date=$DATE" >> "$GITHUB_OUTPUT"
+          if [ -f "archive/$DATE.md" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "今天的日报已存在（$DATE），跳过生成"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "今天还没有日报（$DATE），开始生成"
+          fi
+
       - name: 抓取知乎热榜
+        if: steps.check.outputs.exists == 'false'
         run: node scripts/fetch.mjs
 
       - name: 提炼早报
+        if: steps.check.outputs.exists == 'false'
         run: node scripts/summarize.mjs
 
       - name: 推送到微信
+        if: steps.check.outputs.exists == 'false'
         run: node scripts/push.mjs
 
       - name: 存档到仓库
