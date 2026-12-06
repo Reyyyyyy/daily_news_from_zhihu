@@ -1,53 +1,72 @@
-// 抓取 A 股当日数据并计算指标，输出 facts.json
+// A 股数据抓取：行情走腾讯/新浪（境外可访问），财务走东方财富 F10
 import { writeFile, mkdir } from 'node:fs/promises';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
-const H = { 'User-Agent': UA, Referer: 'https://quote.eastmoney.com/' };
 
-async function getJson(url, opts = {}) {
+async function getText(url, opts = {}) {
   for (let i = 1; i <= 3; i++) {
     try {
       const res = await fetch(url, {
-        headers: { ...H, ...(opts.headers || {}) },
-        signal: AbortSignal.timeout(25000),
-        ...opts,
+        headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/', ...(opts.headers || {}) },
+        signal: AbortSignal.timeout(20000),
       });
-      const text = await res.text();
-      return JSON.parse(text);
+      const buf = Buffer.from(await res.arrayBuffer());
+      return new TextDecoder(opts.gbk ? 'gbk' : 'utf-8').decode(buf);
     } catch (e) {
-      if (i === 3) throw new Error(`${url} -> ${e.message}`);
-      await new Promise((r) => setTimeout(r, 1500 * i));
+      if (i === 3) throw e;
+      await new Promise((r) => setTimeout(r, 1200 * i));
     }
   }
 }
 
-const secid = (code) => (/^[68]/.test(code) ? `1.${code}` : `0.${code}`);
-const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
-const yi = (v) => (v == null ? null : Math.round((v / 1e8) * 100) / 100);
+async function getJson(url, opts = {}) {
+  const text = await getText(url, opts);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`${url} 返回非 JSON：${text.slice(0, 80)}`);
+  }
+}
+
+function parseTencent(text) {
+  const out = {};
+  for (const line of text.split(';')) {
+    const m = line.match(/v_(\w+)="([^"]*)"/);
+    if (!m) continue;
+    const f = m[2].split('~');
+    out[m[1]] = {
+      name: f[1],
+      code: f[2],
+      price: +f[3],
+      prevClose: +f[4],
+      time: f[30],
+      change: +f[31],
+      pct: +f[32],
+      high: +f[33],
+      low: +f[34],
+      amountWan: +f[37],
+      turnover: +f[38],
+      pe: +f[39],
+      floatCapYi: +f[44],
+      capYi: +f[45],
+      pb: +f[46],
+    };
+  }
+  return out;
+}
 
 function ma(arr, n) {
   if (arr.length < n) return null;
-  const slice = arr.slice(-n);
-  return slice.reduce((a, b) => a + b, 0) / n;
+  const s = arr.slice(-n);
+  return s.reduce((a, b) => a + b, 0) / n;
 }
-
 function ema(arr, n) {
-  if (!arr.length) return [];
   const k = 2 / (n + 1);
   const out = [arr[0]];
   for (let i = 1; i < arr.length; i++) out.push(arr[i] * k + out[i - 1] * (1 - k));
   return out;
 }
-
-function macd(closes) {
-  const e12 = ema(closes, 12);
-  const e26 = ema(closes, 26);
-  const dif = e12.map((v, i) => v - e26[i]);
-  const dea = ema(dif, 9);
-  return { dif: dif[dif.length - 1], dea: dea[dea.length - 1], hist: (dif[dif.length - 1] - dea[dea.length - 1]) * 2 };
-}
-
 function rsi(closes, n = 14) {
   if (closes.length < n + 1) return null;
   let gain = 0;
@@ -57,171 +76,141 @@ function rsi(closes, n = 14) {
     if (d >= 0) gain += d;
     else loss -= d;
   }
-  const rs = loss === 0 ? Infinity : gain / loss;
-  return rs === Infinity ? 100 : 100 - 100 / (1 + rs);
+  if (loss === 0) return 100;
+  const rs = gain / loss;
+  return 100 - 100 / (1 + rs);
 }
 
-function percentile(arr, v) {
-  const below = arr.filter((x) => x < v).length;
-  return Math.round((below / arr.length) * 100);
-}
+const secid = (code) => (/^[68]/.test(code) ? `sh${code}` : `sz${code}`);
+const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 100) / 100 : null);
 
 (async () => {
-  // ---------- 1. 指数 ----------
-  const idx = await getJson(
-    'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&secids=1.000001,0.399001,0.399006,1.000688,0.899050&fields=f2,f3,f4,f6,f12,f14'
-  );
-  const indices = (idx.data?.diff || []).map((d) => ({
-    name: d.f14,
-    code: d.f12,
-    price: d.f2,
-    pct: d.f3,
-    amountYi: yi(d.f6),
+  // ---------- 指数（腾讯） ----------
+  const idxCodes = ['sh000001', 'sz399001', 'sz399006', 'sh000688', 'bj899050'];
+  const idxText = await getText(`https://qt.gtimg.cn/q=${idxCodes.join(',')}`, { gbk: true });
+  const idxMap = parseTencent(idxText);
+  const indices = Object.values(idxMap).map((d) => ({
+    name: d.name,
+    code: d.code,
+    price: d.price,
+    pct: d.pct,
+    amountYi: yiFromWan(d.amountWan),
   }));
+  const tradeDate = (Object.values(idxMap)[0]?.time || '').slice(0, 8);
+  const tradeDateStr = tradeDate ? `${tradeDate.slice(0, 4)}-${tradeDate.slice(4, 6)}-${tradeDate.slice(6, 8)}` : null;
 
-  // ---------- 2. 涨跌家数：用二级行业成分股数量汇总，避免逐页拉全市场 ----------
-  let breadth = null;
+  // ---------- 行业板块（新浪，GBK） ----------
+  let industries = [];
   try {
-    const industryPages = await Promise.all(
-      [1, 2, 3, 4, 5].map((pn) =>
-        getJson(
-          `https://push2.eastmoney.com/api/qt/clist/get?pn=${pn}&pz=100&po=1&np=1&fltt=2&invt=2&fid=f3&fs=m:90+t:2&fields=f12,f14,f104,f105`
-        )
-      )
-    );
-    const lvl2 = industryPages
-      .flatMap((p) => p.data?.diff || [])
-      .filter((d) => /Ⅱ$/.test(d.f14 || ''));
-    const up = lvl2.reduce((a, d) => a + (d.f104 || 0), 0);
-    const down = lvl2.reduce((a, d) => a + (d.f105 || 0), 0);
-    if (up + down > 3000) breadth = { up, down, total: up + down, note: '按二级行业成分股汇总' };
+    const hyText = await getText('https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php', { gbk: true });
+    const jsonStr = hyText.slice(hyText.indexOf('{'), hyText.lastIndexOf('}') + 1);
+    const obj = JSON.parse(jsonStr);
+    industries = Object.values(obj)
+      .map((line) => {
+        const p = String(line).split(',');
+        return {
+          name: p[1],
+          count: +p[2],
+          pct: +p[5],
+          amountYi: yiFromWan(+p[7] / 10000),
+          leader: p[12],
+          leaderPct: +p[9],
+        };
+      })
+      .filter((x) => x.name);
   } catch (e) {
-    console.log('涨跌家数获取失败：' + e.message);
+    console.log('行业板块获取失败：' + e.message);
   }
+  industries.sort((a, b) => b.pct - a.pct);
+  const industryTop = industries.slice(0, 8);
+  const industryBottom = industries.slice(-3).reverse();
+  const upSectors = industries.filter((x) => x.pct > 0).length;
+  const downSectors = industries.filter((x) => x.pct < 0).length;
 
-  // ---------- 3. 板块 ----------
-  const sectorUrl = (type, pz, fid) =>
-    `https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=${pz}&po=1&np=1&fltt=2&invt=2&fid=${fid}&fs=m:90+t:${type}&fields=f12,f14,f3,f62,f104,f105`;
-  const ind = await getJson(sectorUrl(2, 90, 'f3')).catch(() => ({ data: { diff: [] } }));
-  const industries = (ind.data?.diff || []).map((d) => ({
-    name: d.f14,
-    pct: d.f3,
-    mainInflowYi: yi(d.f62),
-    up: d.f104,
-    down: d.f105,
-  }));
-  const industryTop = [];
-  const seenBase = new Set();
-  for (const s of industries) {
-    const base = s.name.replace(/[ⅠⅡⅢ]+$/, '');
-    if (seenBase.has(base)) continue;
-    seenBase.add(base);
-    industryTop.push(s);
-    if (industryTop.length >= 8) break;
-  }
-  const con = await getJson(sectorUrl(3, 10, 'f3')).catch(() => ({ data: { diff: [] } }));
-  const concepts = (con.data?.diff || []).map((d) => ({
-    name: d.f14,
-    pct: d.f3,
-    mainInflowYi: yi(d.f62),
-  }));
-
-  // ---------- 4. 个股榜单 ----------
-  const stockUrl = (fid, pz) =>
-    `https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=${pz}&po=1&np=1&fltt=2&invt=2&fid=${fid}&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23&fields=f12,f14,f2,f3,f6,f8,f9,f20`;
-  const gainers = ((await getJson(stockUrl('f3', 20)).catch(() => ({ data: { diff: [] } }))).data?.diff || []).map((d) => ({
-    code: d.f12,
-    name: d.f14,
-    price: d.f2,
-    pct: d.f3,
-    amountYi: yi(d.f6),
-    turnover: d.f8,
-    pe: d.f9,
-    capYi: yi(d.f20),
-  }));
-  const turnover = ((await getJson(stockUrl('f6', 20)).catch(() => ({ data: { diff: [] } }))).data?.diff || []).map((d) => ({
-    code: d.f12,
-    name: d.f14,
-    price: d.f2,
-    pct: d.f3,
-    amountYi: yi(d.f6),
-    turnover: d.f8,
-    pe: d.f9,
-    capYi: yi(d.f20),
-  }));
-
-  // ---------- 5. 人气榜 ----------
-  const pop = await getJson('https://emappdata.eastmoney.com/stockrank/getAllCurrentList', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      appId: 'appId01',
-      globalId: '786e4c21-70dc-435a-93bb-38',
-      marketType: '',
-      pageNo: 1,
-      pageSize: 20,
-    }),
+  // ---------- 个股榜单（新浪） ----------
+  const sinaRank = (sort) =>
+    getJson(
+      `https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData?page=1&num=20&sort=${sort}&asc=0&node=hs_a`
+    );
+  const mapStock = (s, i) => ({
+    rank: i + 1,
+    code: s.code,
+    name: s.name,
+    price: +s.trade,
+    pct: +s.changepercent,
+    amountYi: yiFromWan(+s.amount / 10000),
+    turnover: +s.turnoverratio,
+    pe: +s.per,
+    pb: +s.pb,
+    capYi: yiFromWan(+s.mktcap / 1e4),
   });
-  const popularity = (pop.data || []).map((d, i) => ({
-    rank: d.rk || i + 1,
-    code: String(d.sc || '').slice(2),
-    market: String(d.sc || '').slice(0, 2),
-  }));
+  const gainers = ((await sinaRank('changepercent').catch(() => [])) || []).map(mapStock);
+  const turnover = ((await sinaRank('amount').catch(() => [])) || []).map(mapStock);
 
-  // ---------- 6. 选“最火公司”：人气榜与成交额榜交集 ----------
+  // ---------- 人气榜（东方财富，境外可能不可用，失败则降级） ----------
+  let popularity = [];
+  try {
+    const pop = await getJson('https://emappdata.eastmoney.com/stockrank/getAllCurrentList', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        appId: 'appId01',
+        globalId: '786e4c21-70dc-435a-93bb-38',
+        marketType: '',
+        pageNo: 1,
+        pageSize: 20,
+      }),
+    });
+    popularity = (pop.data || []).map((d, i) => ({ rank: d.rk || i + 1, code: String(d.sc || '').slice(2) }));
+  } catch {
+    popularity = [];
+  }
+
+  // ---------- 选“最火公司”：人气榜 ∩ 成交额榜 ----------
   const turnoverByCode = new Map(turnover.map((s, i) => [s.code, { ...s, turnoverRank: i + 1 }]));
-  const popByCode = new Map(popularity.map((p) => [p.code, p]));
-  const candidates = popularity.slice(0, 15).map((p) => {
-    const t = turnoverByCode.get(p.code);
-    return {
-      code: p.code,
-      popRank: p.rank,
-      turnoverRank: t ? t.turnoverRank : 999,
-      name: t?.name || null,
-      score: p.rank + (t ? t.turnoverRank : 60),
-    };
-  });
-  candidates.sort((a, b) => a.score - b.score);
-  let hot = candidates[0];
-  if (!hot || !hot.name) {
-    if (!turnover.length) {
-      console.error('行情榜单为空：可能被上游限流，请稍后重试');
-      process.exit(1);
-    }
-    hot = { code: turnover[0].code, name: turnover[0].name, popRank: null, turnoverRank: 1, score: 1 };
+  let hot = null;
+  if (popularity.length) {
+    const cand = popularity
+      .slice(0, 15)
+      .map((p) => {
+        const t = turnoverByCode.get(p.code);
+        return t ? { ...t, popRank: p.rank, score: p.rank + t.turnoverRank } : null;
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.score - b.score);
+    hot = cand[0] || null;
   }
+  if (!hot) hot = turnover[0] || gainers[0];
+  if (!hot) {
+    console.error('行情榜单为空，抓取失败');
+    process.exit(1);
+  }
+  hot.popRank = hot.popRank ?? null;
 
-  // ---------- 7. 个股详情 ----------
+  // ---------- 个股快照与 K 线（腾讯） ----------
   const sid = secid(hot.code);
-  // 用 ulist 而不是 stock/get：后者对境外 IP 常返回 HTML 反爬页
-  const detail = await getJson(
-    `https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&secids=${sid}&fields=f2,f3,f12,f14,f20,f21,f9,f23,f8`
-  );
-  const d0 = detail.data?.diff?.[0] || {};
+  const qText = await getText(`https://qt.gtimg.cn/q=${sid}`, { gbk: true });
+  const q = parseTencent(qText)[sid] || {};
   const quote = {
-    code: d0.f12,
-    name: d0.f14,
-    price: num(d0.f2),
-    pct: num(d0.f3),
-    capYi: yi(d0.f20),
-    floatCapYi: yi(d0.f21),
-    peDynamic: num(d0.f9),
-    pb: num(d0.f23),
-    turnover: num(d0.f8),
-    roe: null,
+    code: q.code,
+    name: q.name,
+    price: q.price,
+    pct: q.pct,
+    capYi: q.capYi,
+    floatCapYi: q.floatCapYi,
+    pe: q.pe,
+    pb: q.pb,
+    turnover: q.turnover,
   };
 
-  // K 线（近 3 年）
-  const kl = await getJson(
-    `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${sid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58&klt=101&fqt=1&beg=20230101&end=20500101`
-  );
-  const klines = (kl.data?.klines || []).map((line) => {
-    const [date, open, close, high, low, volume, amount] = line.split(',');
-    return { date, open: +open, close: +close, high: +high, low: +low, volume: +volume, amount: +amount };
-  });
+  const kJson = await getJson(`https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${sid},day,,,800,qfq`);
+  const kNode = kJson.data?.[sid] || {};
+  const rawK = kNode.qfqday || kNode.day || [];
+  const klines = rawK.map((a) => ({ date: a[0], open: +a[1], close: +a[2], high: +a[3], low: +a[4], volume: +a[5] }));
   const closes = klines.map((k) => k.close);
   const last = klines[klines.length - 1];
-  const m = macd(closes);
+  const dif = ema(closes, 12).map((v, i) => v - ema(closes, 26)[i]);
+  const dea = ema(dif, 9);
   const technical = {
     date: last?.date,
     close: last?.close,
@@ -230,83 +219,79 @@ function percentile(arr, v) {
     ma20: ma(closes, 20),
     ma60: ma(closes, 60),
     ma120: ma(closes, 120),
-    macd: { dif: +m.dif.toFixed(3), dea: +m.dea.toFixed(3), hist: +m.hist.toFixed(3) },
+    macd: { dif: +dif[dif.length - 1].toFixed(3), dea: +dea[dea.length - 1].toFixed(3), hist: +((dif[dif.length - 1] - dea[dea.length - 1]) * 2).toFixed(3) },
     rsi14: rsi(closes),
-    volRatio: last && klines.length > 6 ? +(last.volume / ma(klines.map((k) => k.volume), 5)).toFixed(2) : null,
-    pricePercentile3y: closes.length > 100 ? percentile(closes, last.close) : null,
+    volRatio: klines.length > 6 ? +(last.volume / ma(klines.map((k) => k.volume), 5)).toFixed(2) : null,
+    pricePercentile3y: Math.round((closes.filter((c) => c < last.close).length / closes.length) * 100),
     high3y: Math.max(...closes),
     low3y: Math.min(...closes),
     chg5d: closes.length > 5 ? +(((last.close / closes[closes.length - 6] - 1) * 100).toFixed(2)) : null,
     chg20d: closes.length > 20 ? +(((last.close / closes[closes.length - 21] - 1) * 100).toFixed(2)) : null,
   };
 
-  // 资金流（近 10 日）
-  const ff = await getJson(
-    `https://push2.eastmoney.com/api/qt/stock/fflow/kline/get?lmt=30&klt=101&secid=${sid}&fields1=f1,f2,f3,f7&fields2=f51,f52,f53,f54,f55,f56`
-  );
-  const flows = (ff.data?.klines || []).slice(-10).map((line) => {
-    const p = line.split(',');
-    return { date: p[0], mainYi: yi(+p[1]) };
-  });
-  const main5 = flows.slice(-5).reduce((a, b) => a + (b.mainYi || 0), 0);
-
-  // 财务
-  const finCode = `${
-    /^6/.test(hot.code) ? 'SH' : 'SZ'
-  }${hot.code}`;
+  // ---------- 财务、主营、研报（东方财富 F10，境外可访问） ----------
+  const finCode = `${/^6/.test(hot.code) ? 'SH' : 'SZ'}${hot.code}`;
   const fin = await getJson(
     `https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/ZYZBAjaxNew?type=0&code=${finCode}`
-  );
+  ).catch(() => ({ data: [] }));
   const f = fin.data?.[0] || {};
   const financials = {
     reportDate: (f.REPORT_DATE || '').slice(0, 10),
     reportType: f.REPORT_DATE_NAME,
-    revenueYi: yi(f.TOTALOPERATEREVE),
-    revenueYoy: num(f.TOTALOPERATEREVETZ),
-    netProfitYi: yi(f.PARENTNETPROFIT),
-    netProfitYoy: num(f.PARENTNETPROFITTZ),
-    grossMargin: num(f.XSMLL),
-    netMargin: num(f.XSJLL),
-    roe: num(f.ROEJQ),
-    debtRatio: num(f.ZCFZL),
-    eps: num(f.EPSJB),
-    bps: num(f.BPS),
+    revenueYi: yiFromWan((f.TOTALOPERATEREVE || 0) / 10000),
+    revenueYoy: f.TOTALOPERATEREVETZ ?? null,
+    netProfitYi: yiFromWan((f.PARENTNETPROFIT || 0) / 10000),
+    netProfitYoy: f.PARENTNETPROFITTZ ?? null,
+    grossMargin: f.XSMLL ?? null,
+    netMargin: f.XSJLL ?? null,
+    roe: f.ROEJQ ?? null,
+    debtRatio: f.ZCFZL ?? null,
+    eps: f.EPSJB ?? null,
+    bps: f.BPS ?? null,
   };
 
-  // 主营构成
   const biz = await getJson(
     `https://emweb.securities.eastmoney.com/PC_HSF10/BusinessAnalysis/PageAjax?code=${finCode}`
-  );
+  ).catch(() => ({ zygcfx: [], zyfw: [] }));
   const zy = (biz.zygcfx || []).filter((x) => x.MAINOP_TYPE === '2');
-  const latestBizDate = zy[0]?.REPORT_DATE;
+  const bizDate = zy[0]?.REPORT_DATE;
   const business = zy
-    .filter((x) => x.REPORT_DATE === latestBizDate)
+    .filter((x) => x.REPORT_DATE === bizDate)
     .sort((a, b) => (b.MAIN_BUSINESS_INCOME || 0) - (a.MAIN_BUSINESS_INCOME || 0))
     .slice(0, 5)
     .map((x) => ({
       item: x.ITEM_NAME,
-      incomeYi: yi(x.MAIN_BUSINESS_INCOME),
+      incomeYi: yiFromWan((x.MAIN_BUSINESS_INCOME || 0) / 10000),
       ratio: x.MBI_RATIO ? +(x.MBI_RATIO * 100).toFixed(1) : null,
       grossMargin: x.GROSS_RPOFIT_RATIO ? +(x.GROSS_RPOFIT_RATIO * 100).toFixed(1) : null,
     }));
-  const profile = {
-    industry: (biz.zyfw?.[0]?.SECUCODE ? null : null) || null,
-    scope: biz.zyfw?.[0]?.BUSINESS_SCOPE || null,
-  };
 
-  // 研报
-  const rep = await getJson(
+  const reports = await getJson(
     `https://reportapi.eastmoney.com/report/list?pageSize=6&pageNo=1&qType=0&code=${hot.code}&beginTime=2026-06-01&endTime=2026-12-31`
-  );
-  const reports = (rep.data || []).map((r) => ({
-    title: r.title,
-    org: r.orgSName,
-    date: (r.publishDate || '').slice(0, 10),
-    rating: r.emRatingName,
-    peThisYear: num(parseFloat(r.predictThisYearPe)),
-    peNextYear: num(parseFloat(r.predictNextYearPe)),
-    targetPrice: num(parseFloat(r.indvAimPriceT || '')),
-  }));
+  )
+    .then((r) =>
+      (r.data || []).map((x) => ({
+        title: x.title,
+        org: x.orgSName,
+        date: (x.publishDate || '').slice(0, 10),
+        rating: x.emRatingName,
+        peNextYear: x.predictNextYearPe ? +x.predictNextYearPe : null,
+      }))
+    )
+    .catch(() => []);
+
+  // ---------- 资金流向（新浪，主力=超大单+大单） ----------
+  let moneyFlow = null;
+  try {
+    const mf = await getJson(
+      `https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssi_ssfx_flzjtj?daima=${sid}`
+    );
+    const inflow = (+mf.r0_in || 0) + (+mf.r1_in || 0);
+    const outflow = (+mf.r0_out || 0) + (+mf.r1_out || 0);
+    moneyFlow = { netYi: yiFromWan((inflow - outflow) / 10000), inflowYi: yiFromWan(inflow / 10000), outflowYi: yiFromWan(outflow / 10000) };
+  } catch {
+    moneyFlow = null;
+  }
 
   const todayCN = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Shanghai',
@@ -314,33 +299,29 @@ function percentile(arr, v) {
     month: '2-digit',
     day: '2-digit',
   }).format(new Date());
-  const isTradingDay = technical.date === todayCN;
+  const isTradingDay = tradeDateStr === todayCN;
   if (!isTradingDay && !process.env.FORCE) {
-    console.log(`非交易日：最新数据 ${technical.date}，今天 ${todayCN}，跳过`);
+    console.log(`非交易日：最新数据 ${tradeDateStr}，今天 ${todayCN}，跳过`);
   }
 
   const facts = {
     generatedAt: new Date().toISOString(),
-    tradeDate: technical.date,
+    tradeDate: tradeDateStr,
     todayCN,
     skip: !isTradingDay && !process.env.FORCE,
+    sources: '行情：腾讯/新浪；财务：东方财富 F10',
     indices,
-    breadth,
+    breadth: upSectors + downSectors > 0 ? { upSectors, downSectors, note: '按行业涨跌统计' } : null,
     industries: industryTop,
-    concepts,
+    industryBottom,
     gainers,
     turnover,
-    popularity: popularity.slice(0, 10),
-    hotStock: { ...hot, quote, technical, flows, main5Yi: main5, financials, business, profile, reports },
+    hotStock: { ...hot, quote, technical, financials, business, reports, moneyFlow },
   };
 
   await mkdir('data', { recursive: true });
   await writeFile('data/ashare.json', JSON.stringify(facts, null, 2), 'utf8');
-  console.log('日期:', facts.tradeDate);
-  console.log('指数:', indices.map((i) => `${i.name} ${i.pct}%`).join(' | '));
-  console.log('涨跌:', `${breadth.up} 涨 / ${breadth.down} 跌, 涨停 ${breadth.limitUp}`);
-  console.log('热门行业:', industries.slice(0, 5).map((x) => `${x.name} ${x.pct}%`).join(' | '));
-  console.log('最火公司:', hot.name, hot.code, '人气', hot.popRank, '成交额', hot.turnoverRank);
-  console.log('财务:', JSON.stringify(financials));
-  console.log('技术:', JSON.stringify(technical));
+  console.log(`交易日 ${tradeDateStr}；指数 ${indices.map((i) => `${i.name}${i.pct}%`).join(' ')}`);
+  console.log(`行业上涨 ${upSectors} / 下跌 ${downSectors}；最火 ${hot.name}(${hot.code})`);
+  console.log('财务', JSON.stringify(financials));
 })();
