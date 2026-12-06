@@ -193,23 +193,22 @@ function percentile(arr, v) {
 
   // ---------- 7. 个股详情 ----------
   const sid = secid(hot.code);
+  // 用 ulist 而不是 stock/get：后者对境外 IP 常返回 HTML 反爬页
   const detail = await getJson(
-    `https://push2.eastmoney.com/api/qt/stock/get?fltt=2&secid=${sid}&fields=f43,f57,f58,f116,f117,f162,f167,f168,f173,f60,f44,f45`
+    `https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&secids=${sid}&fields=f2,f3,f12,f14,f20,f21,f9,f23,f8`
   );
-  const q = detail.data || {};
+  const d0 = detail.data?.diff?.[0] || {};
   const quote = {
-    code: q.f57,
-    name: q.f58,
-    price: num(q.f43),
-    prevClose: num(q.f60),
-    high52: num(q.f44),
-    low52: num(q.f45),
-    capYi: yi(q.f116),
-    floatCapYi: yi(q.f117),
-    peDynamic: num(q.f162),
-    pb: num(q.f167),
-    turnover: num(q.f168),
-    roe: num(q.f173),
+    code: d0.f12,
+    name: d0.f14,
+    price: num(d0.f2),
+    pct: num(d0.f3),
+    capYi: yi(d0.f20),
+    floatCapYi: yi(d0.f21),
+    peDynamic: num(d0.f9),
+    pb: num(d0.f23),
+    turnover: num(d0.f8),
+    roe: null,
   };
 
   // K 线（近 3 年）
