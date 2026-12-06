@@ -18,7 +18,6 @@ if (facts.skip) {
   process.exit(0);
 }
 
-const now = new Date();
 const [y, m, d] = String(facts.tradeDate).split('-').map(Number);
 const tradeDay = new Date(Date.UTC(y, m - 1, d, 4));
 const dateCN = new Intl.DateTimeFormat('zh-CN', {
@@ -29,31 +28,22 @@ const dateCN = new Intl.DateTimeFormat('zh-CN', {
 }).format(tradeDay);
 const fileDate = facts.tradeDate;
 
-const h = facts.hotStock;
-const pct = (v) => (v == null ? '—' : `${v > 0 ? '+' : ''}${v}%`);
-const yi = (v) => (v == null ? '—' : `${v} 亿`);
+const pct = (v) => (v == null || Number.isNaN(v) ? '—' : `${v > 0 ? '+' : ''}${v}%`);
+const yi = (v) => (v == null || Number.isNaN(v) ? '—' : `${v} 亿`);
 
-const indexLines = facts.indices
-  .map((i) => `${i.name} ${i.price}（${pct(i.pct)}，成交${yi(i.amountYi)}）`)
-  .join('\n');
-
-const breadthText = facts.breadth
-  ? `${facts.breadth.total} 只交易：${facts.breadth.up} 涨 / ${facts.breadth.down} 跌${facts.breadth.note ? `（${facts.breadth.note}）` : ''}`
-  : '数据不足（上游接口未返回）';
+const indexLines = facts.indices.map((i) => `${i.name} ${i.price}（${pct(i.pct)}，成交 ${yi(i.amountYi)}）`).join('\n');
 
 const sectorLines = facts.industries
-  .slice(0, 8)
-  .map((s) => `${s.name} ${pct(s.pct)}，主力净流入 ${yi(s.mainInflowYi)}，${s.up} 涨/${s.down} 跌`)
-  .join('\n') || '数据不足';
+  .map((s) => `${s.name} ${pct(s.pct)}，${s.count} 只成分，领涨 ${s.leader || '—'} ${pct(s.leaderPct)}`)
+  .join('\n');
 
-const conceptLines = facts.concepts
-  .slice(0, 8)
-  .map((s) => `${s.name} ${pct(s.pct)}，主力净流入 ${yi(s.mainInflowYi)}`)
+const bottomLines = (facts.industryBottom || [])
+  .map((s) => `${s.name} ${pct(s.pct)}，领涨 ${s.leader || '—'} ${pct(s.leaderPct)}`)
   .join('\n');
 
 const gainerLines = facts.gainers
   .slice(0, 8)
-  .map((s) => `${s.name}(${s.code}) ${pct(s.pct)}，成交 ${yi(s.amountYi)}，换手 ${s.turnover}%，PE ${s.pe ?? '—'}`)
+  .map((s) => `${s.name}(${s.code}) ${pct(s.pct)}，成交 ${yi(s.amountYi)}，换手 ${s.turnover}%，PE ${s.pe || '—'}`)
   .join('\n');
 
 const turnoverLines = facts.turnover
@@ -61,17 +51,28 @@ const turnoverLines = facts.turnover
   .map((s) => `${s.name}(${s.code}) 成交 ${yi(s.amountYi)}，${pct(s.pct)}，换手 ${s.turnover}%`)
   .join('\n');
 
+const h = facts.hotStock;
+const q = h.quote;
+const t = h.technical;
+const f = h.financials;
+
+const quoteText = [
+  `现价 ${q.price}（${pct(q.pct)}），总市值 ${yi(q.capYi)}，流通市值 ${yi(q.floatCapYi)}`,
+  `PE ${q.pe ?? '—'}，PB ${q.pb ?? '—'}，换手率 ${q.turnover ?? '—'}%`,
+].join('\n');
+
 const bizLines = (h.business || [])
   .map((b) => `${b.item}：收入 ${yi(b.incomeYi)}，占比 ${b.ratio}%，毛利率 ${b.grossMargin ?? '—'}%`)
-  .join('\n');
+  .join('\n') || '数据不足';
 
-const reportLines = (h.reports || []).length
-  ? h.reports.map((r) => `${r.date} ${r.org}《${r.title}》评级 ${r.rating || '—'}，预测今年 PE ${r.peThisYear ?? '—'}`).join('\n')
-  : '近期无卖方研报覆盖';
+const finText = [
+  `报告期 ${f.reportDate}（${f.reportType}）`,
+  `营收 ${yi(f.revenueYi)}，同比 ${f.revenueYoy?.toFixed?.(1) ?? '—'}%`,
+  `归母净利 ${yi(f.netProfitYi)}，同比 ${f.netProfitYoy?.toFixed?.(1) ?? '—'}%`,
+  `毛利率 ${f.grossMargin?.toFixed?.(1) ?? '—'}%，净利率 ${f.netMargin?.toFixed?.(1) ?? '—'}%，ROE ${f.roe?.toFixed?.(2) ?? '—'}%`,
+  `资产负债率 ${f.debtRatio?.toFixed?.(1) ?? '—'}%，EPS ${f.eps ?? '—'}，BPS ${f.bps ?? '—'}`,
+].join('\n');
 
-const flowLines = (h.flows || []).map((f) => `${f.date} 主力净流入 ${yi(f.mainYi)}`).join('\n');
-
-const t = h.technical;
 const techText = [
   `收盘 ${t.close}，MA5 ${t.ma5?.toFixed(2)} / MA10 ${t.ma10?.toFixed(2)} / MA20 ${t.ma20?.toFixed(2)} / MA60 ${t.ma60?.toFixed(2)}`,
   `MACD：DIF ${t.macd.dif}，DEA ${t.macd.dea}，柱 ${t.macd.hist}`,
@@ -80,20 +81,17 @@ const techText = [
   `近 5 日 ${pct(t.chg5d)}，近 20 日 ${pct(t.chg20d)}`,
 ].join('\n');
 
-const f = h.financials;
-const finText = [
-  `报告期 ${f.reportDate}（${f.reportType}）`,
-  `营收 ${yi(f.revenueYi)}，同比 ${f.revenueYoy?.toFixed(1)}%`,
-  `归母净利 ${yi(f.netProfitYi)}，同比 ${f.netProfitYoy?.toFixed(1)}%`,
-  `毛利率 ${f.grossMargin?.toFixed(1)}%，净利率 ${f.netMargin?.toFixed(1)}%，ROE ${f.roe?.toFixed(2)}%`,
-  `资产负债率 ${f.debtRatio?.toFixed(1)}%，EPS ${f.eps}，BPS ${f.bps}`,
-].join('\n');
+const flowText = h.moneyFlow
+  ? `据新浪资金流向：超大单+大单净流入 ${yi(h.moneyFlow.netYi)}（流入 ${yi(h.moneyFlow.inflowYi)}，流出 ${yi(h.moneyFlow.outflowYi)}）`
+  : '数据不足（资金流接口未返回）';
 
-const q = h.quote;
-const quoteText = [
-  `现价 ${q.price}，总市值 ${yi(q.capYi)}，流通市值 ${yi(q.floatCapYi)}`,
-  `PE(动) ${q.peDynamic ?? '—'}，PB ${q.pb ?? '—'}，ROE ${q.roe ?? '—'}%`,
-].join('\n');
+const reportLines = (h.reports || []).length
+  ? h.reports.map((r) => `${r.date} ${r.org}《${r.title}》评级 ${r.rating || '—'}`).join('\n')
+  : '近期无卖方研报覆盖';
+
+const breadthText = facts.breadth
+  ? `行业层面 ${facts.breadth.upSectors} 个上涨、${facts.breadth.downSectors} 个下跌（${facts.breadth.note}）`
+  : '数据不足';
 
 const SYSTEM = [
   '你是一名严谨的 A 股复盘分析师。',
@@ -103,20 +101,21 @@ const SYSTEM = [
   '3. 不预测股价、不给目标价、不写“建议买入/卖出”，只做事实与结构分析。',
   '4. 明确区分“数据事实”和“推断”，推断要标注“（推断）”。',
   '5. 净利润为负时，PE 标注为“不适用”，改用 PB、价格分位、涨幅等描述估值状态。',
+  '6. 数据口径说明：涨跌家数按行业板块统计，不是个股家数，不要写成“XX 只个股下跌”。',
 ].join('\n');
 
-const USER = `数据日期：${facts.tradeDate}（收盘）。
+const USER = `数据日期：${facts.tradeDate}（收盘）。数据来源：${facts.sources}。
 
 【指数】
 ${indexLines}
 
-【市场宽度】${breadthText}。
+【行业宽度】${breadthText}
 
-【行业板块】
+【领涨行业】
 ${sectorLines}
 
-【概念板块】
-${conceptLines}
+【领跌行业】
+${bottomLines}
 
 【涨幅榜】
 ${gainerLines}
@@ -125,31 +124,29 @@ ${gainerLines}
 ${turnoverLines}
 
 【最火公司】${h.name}（${h.code}）
-- 人气榜排名 ${h.popRank ?? '—'}，成交额榜排名 ${h.turnoverRank ?? '—'}
+- 成交额榜排名 ${h.turnoverRank ?? '—'}，人气榜排名 ${h.popRank ?? '—'}
 - ${quoteText}
 - 主营构成：
 ${bizLines}
-- 经营范围：${h.profile?.scope || '—'}
 - 财务：
 ${finText}
+- 资金：${flowText}
 - 研报：
 ${reportLines}
-- 资金流：
-${flowLines}
 - 技术面：
 ${techText}
 
-请输出 Markdown 复盘，结构如下（总字数 1500~1800）：
+请输出 Markdown 复盘（总字数 1500~1800）：
 
 # A股复盘 · ${dateCN}
 
 > 一句话定调，不超过 40 字
 
 ## 一、大盘
-（200~300 字：指数表现、成交额、涨跌家数对比、风格特征、情绪温度）
+（200~300 字：指数表现、成交额、行业涨跌面、风格特征、情绪判断）
 
 ## 二、板块
-（200 字左右：领涨行业 3~5 个，说明涨幅与主力资金方向；点出领跌或分化的方向；概念热点一句话）
+（200 字左右：领涨行业 3~5 个，领跌方向，说明资金与结构）
 
 ## 三、热门个股
 （5 只，每只一行：名称（代码）涨幅、成交额、换手、一句话看点，必须带数字）
@@ -158,7 +155,7 @@ ${techText}
 ### 1. 做什么生意
 ### 2. 收入结构
 ### 3. 竞争力（标注推断）
-### 4. 行业前景（引用研报观点并注明机构/日期）
+### 4. 行业前景（引用研报观点并注明机构/日期；无研报则写数据不足）
 ### 5. 财务
 ### 6. 估值与泡沫
 ### 7. 资金面
@@ -166,9 +163,9 @@ ${techText}
 ### 9. 风险
 
 ## 五、风险提示
-（2~3 条 + 一句免责声明：仅供个人参考，不构成投资建议）
+（2~3 条 + 免责声明：仅供个人参考，不构成投资建议）
 
-注意：第四节约 600 字；如果公司净利润为负，明确指出“当前处于亏损状态，PE 不适用”，并用 PB、价格分位、短期涨幅描述估值与情绪。`;
+注意：第四节约 600 字；如果净利润为负，明确写“当前处于亏损状态，PE 不适用”。`;
 
 const res = await fetch(`${BASE}/chat/completions`, {
   method: 'POST',
