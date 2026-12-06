@@ -1,0 +1,78 @@
+name: A股复盘
+
+on:
+  schedule:
+    # 10:00 UTC = 18:00 北京时间；10:30 为 GitHub 侧的兜底
+    - cron: '0 10 * * *'
+    - cron: '30 10 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 忽略交易日检查（用于手动测试）
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ashare-digest
+  cancel-in-progress: false
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TZ: Asia/Shanghai
+      LLM_BASE_URL: ${{ vars.LLM_BASE_URL || 'https://api.deepseek.com/v1' }}
+      LLM_MODEL: ${{ vars.LLM_MODEL || 'deepseek-flash' }}
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+      PUSH_PROVIDER: pushplus
+      PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+      FORCE: ${{ inputs.force && '1' || '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 检查今天是否已经生成过
+        id: check
+        run: |
+          DATE=$(date +%F)
+          if [ -f "archive/ashare/$DATE.md" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 抓取行情与基本面
+        if: steps.check.outputs.exists == 'false'
+        run: node scripts/ashare-fetch.mjs
+
+      - name: 生成复盘
+        id: summarize
+        if: steps.check.outputs.exists == 'false'
+        run: node scripts/ashare-summarize.mjs
+
+      - name: 推送到微信
+        if: steps.summarize.outputs.generated == 'true'
+        run: node scripts/push-file.mjs archive/ashare/latest.md
+
+      - name: 存档到仓库
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add archive/ashare
+          if git diff --cached --quiet; then
+            echo "没有新内容"
+          else
+            git commit -m "ashare: $(date +%F)"
+            git push
+          fi
+
+      - name: 失败提醒
+        if: failure()
+        run: node scripts/push-file.mjs --failure
