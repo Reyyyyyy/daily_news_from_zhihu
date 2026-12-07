@@ -1,10 +1,12 @@
 #!/usr/bin/env node
-// 读取 data/ashare.json，调用 DeepSeek 生成 A 股复盘，写入 archive/ashare/
-import { readFile, writeFile, mkdir, appendFile } from 'node:fs/promises';
+// 生成《A股投资分析报告》：按模板输出，包含大盘、板块、热门公司、个股深度、7 日跟踪
+import { readFile, writeFile, mkdir, appendFile, readdir } from 'node:fs/promises';
 
 const BASE = (process.env.LLM_BASE_URL || 'https://api.deepseek.com/v1').replace(/\/+$/, '');
 const KEY = process.env.LLM_API_KEY;
 const MODEL = process.env.LLM_MODEL || 'deepseek-flash';
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 if (!KEY) {
   console.error('缺少环境变量 LLM_API_KEY');
@@ -12,7 +14,6 @@ if (!KEY) {
 }
 
 const facts = JSON.parse(await readFile('data/ashare.json', 'utf8'));
-
 if (facts.skip) {
   console.log(`非交易日（数据日期 ${facts.tradeDate}），跳过本次推送`);
   process.exit(0);
@@ -28,27 +29,108 @@ const dateCN = new Intl.DateTimeFormat('zh-CN', {
 }).format(tradeDay);
 const fileDate = facts.tradeDate;
 
+const secid = (code) => (/^[68]/.test(code) ? `sh${code}` : `sz${code}`);
+
+async function getText(url) {
+  const res = await fetch(url, {
+    headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' },
+    signal: AbortSignal.timeout(20000),
+  });
+  return new TextDecoder('gbk').decode(Buffer.from(await res.arrayBuffer()));
+}
+
+async function tencentQuote(code) {
+  const text = await getText(`https://qt.gtimg.cn/q=${secid(code)}`);
+  const m = text.match(/="([^"]*)"/);
+  if (!m) return null;
+  const f = m[1].split('~');
+  return { price: +f[3], pct: +f[32], turnover: +f[38], pe: +f[39], pb: +f[46], capYi: +f[45], time: f[30] };
+}
+
+async function tencentKline(code) {
+  const res = await fetch(
+    `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${secid(code)},day,,,80,qfq`,
+    { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(20000) }
+  );
+  const j = await res.json();
+  const node = j.data?.[secid(code)] || {};
+  return (node.qfqday || node.day || []).map((a) => ({ date: a[0], close: +a[2] }));
+}
+
+// ---------- 过去 7 天热门公司跟踪 ----------
+async function buildTracking() {
+  let files = [];
+  try {
+    files = await readdir('archive/ashare');
+  } catch {
+    return [];
+  }
+  const dates = files
+    .filter((f) => /^\d{4}-\d{2}-\d{2}\.md$/.test(f))
+    .map((f) => f.slice(0, 10))
+    .filter((x) => x < facts.tradeDate)
+    .sort()
+    .slice(-7);
+
+  const picks = new Map();
+  for (const date of dates) {
+    const md = await readFile(`archive/ashare/${date}.md`, 'utf8');
+    let code = null;
+    let name = '';
+    const marker = md.match(/<!-- HOT: (\d{6}) (.+?) -->/);
+    const heading = md.match(/## 四、最火公司：(.+?)（(\d{6})）/);
+    if (marker) {
+      code = marker[1];
+      name = marker[2];
+    } else if (heading) {
+      name = heading[1];
+      code = heading[2];
+    }
+    if (code && !picks.has(code)) picks.set(code, { code, name, date });
+  }
+
+  const out = [];
+  for (const p of [...picks.values()].slice(0, 3)) {
+    try {
+      const q = await tencentQuote(p.code);
+      const ks = await tencentKline(p.code);
+      const base = [...ks].reverse().find((k) => k.date <= p.date) || ks[0];
+      const last = ks[ks.length - 1];
+      out.push({
+        ...p,
+        price: q?.price ?? null,
+        pctToday: q?.pct ?? null,
+        turnover: q?.turnover ?? null,
+        selClose: base?.close ?? null,
+        changeSince: base && q ? +(((q.price / base.close) - 1) * 100).toFixed(2) : null,
+        highSince: base && last ? +(((last.close / base.close) - 1) * 100).toFixed(2) : null,
+      });
+    } catch {
+      out.push({ ...p, price: null });
+    }
+  }
+  return out;
+}
+
+const tracking = await buildTracking();
+
 const pct = (v) => (v == null || Number.isNaN(v) ? '—' : `${v > 0 ? '+' : ''}${v}%`);
 const yi = (v) => (v == null || Number.isNaN(v) ? '—' : `${v} 亿`);
 
 const indexLines = facts.indices.map((i) => `${i.name} ${i.price}（${pct(i.pct)}，成交 ${yi(i.amountYi)}）`).join('\n');
-
 const sectorLines = facts.industries
   .map((s) => `${s.name} ${pct(s.pct)}，${s.count} 只成分，领涨 ${s.leader || '—'} ${pct(s.leaderPct)}`)
   .join('\n');
-
 const bottomLines = (facts.industryBottom || [])
   .map((s) => `${s.name} ${pct(s.pct)}，领涨 ${s.leader || '—'} ${pct(s.leaderPct)}`)
   .join('\n');
-
 const gainerLines = facts.gainers
   .slice(0, 8)
-  .map((s) => `${s.name}(${s.code}) ${pct(s.pct)}，成交 ${yi(s.amountYi)}，换手 ${s.turnover}%，PE ${s.pe || '—'}`)
+  .map((s) => `${s.name}(${s.code}) ${pct(s.pct)}，成交 ${yi(s.amountYi)}，换手 ${s.turnover}%，PE ${s.pe || '—'}，PB ${s.pb || '—'}`)
   .join('\n');
-
 const turnoverLines = facts.turnover
   .slice(0, 8)
-  .map((s) => `${s.name}(${s.code}) 成交 ${yi(s.amountYi)}，${pct(s.pct)}，换手 ${s.turnover}%`)
+  .map((s) => `${s.name}(${s.code}) 成交 ${yi(s.amountYi)}，${pct(s.pct)}，换手 ${s.turnover}%，PE ${s.pe || '—'}，PB ${s.pb || '—'}`)
   .join('\n');
 
 const h = facts.hotStock;
@@ -61,16 +143,18 @@ const quoteText = [
   `PE ${q.pe ?? '—'}，PB ${q.pb ?? '—'}，换手率 ${q.turnover ?? '—'}%`,
 ].join('\n');
 
-const bizLines = (h.business || [])
-  .map((b) => `${b.item}：收入 ${yi(b.incomeYi)}，占比 ${b.ratio}%，毛利率 ${b.grossMargin ?? '—'}%`)
-  .join('\n') || '数据不足';
+const bizLines =
+  (h.business || [])
+    .map((b) => `${b.item}：收入 ${yi(b.incomeYi)}，占比 ${b.ratio}%，毛利率 ${b.grossMargin ?? '—'}%`)
+    .join('\n') || '数据不足';
 
 const finText = [
   `报告期 ${f.reportDate}（${f.reportType}）`,
   `营收 ${yi(f.revenueYi)}，同比 ${f.revenueYoy?.toFixed?.(1) ?? '—'}%`,
   `归母净利 ${yi(f.netProfitYi)}，同比 ${f.netProfitYoy?.toFixed?.(1) ?? '—'}%`,
   `毛利率 ${f.grossMargin?.toFixed?.(1) ?? '—'}%，净利率 ${f.netMargin?.toFixed?.(1) ?? '—'}%，ROE ${f.roe?.toFixed?.(2) ?? '—'}%`,
-  `资产负债率 ${f.debtRatio?.toFixed?.(1) ?? '—'}%，EPS ${f.eps ?? '—'}，BPS ${f.bps ?? '—'}`,
+  `经营现金流 ${yi(f.ocfYi)}，资产负债率 ${f.debtRatio?.toFixed?.(1) ?? '—'}%`,
+  `EPS ${f.eps ?? '—'}，BPS ${f.bps ?? '—'}`,
 ].join('\n');
 
 const techText = [
@@ -82,8 +166,8 @@ const techText = [
 ].join('\n');
 
 const flowText = h.moneyFlow
-  ? `据新浪资金流向：超大单+大单净流入 ${yi(h.moneyFlow.netYi)}（流入 ${yi(h.moneyFlow.inflowYi)}，流出 ${yi(h.moneyFlow.outflowYi)}）`
-  : '数据不足（资金流接口未返回）';
+  ? `超大单+大单净流入 ${yi(h.moneyFlow.netYi)}（流入 ${yi(h.moneyFlow.inflowYi)}，流出 ${yi(h.moneyFlow.outflowYi)}）`
+  : '数据不足';
 
 const reportLines = (h.reports || []).length
   ? h.reports.map((r) => `${r.date} ${r.org}《${r.title}》评级 ${r.rating || '—'}`).join('\n')
@@ -93,18 +177,27 @@ const breadthText = facts.breadth
   ? `行业层面 ${facts.breadth.upSectors} 个上涨、${facts.breadth.downSectors} 个下跌（${facts.breadth.note}）`
   : '数据不足';
 
+const trackingText = tracking.length
+  ? tracking
+      .map(
+        (x) =>
+          `${x.name}(${x.code}) 入选日 ${x.date}，入选以来 ${pct(x.changeSince)}，现价 ${x.price ?? '—'}，今日 ${pct(x.pctToday)}，换手 ${x.turnover ?? '—'}%`
+      )
+      .join('\n')
+  : '暂无历史跟踪记录（系统刚启用）';
+
 const SYSTEM = [
-  '你是一名严谨的 A 股复盘分析师。',
+  '你是一名严谨的 A 股研究分析师，按固定模板输出《A股投资分析报告》。',
   '硬性规则：',
-  '1. 只使用给定数据，不补充、不推测数据；数据没有的，就写“数据不足”。',
-  '2. 每一个判断后面必须跟具体数字或分位，不允许空泛结论。',
-  '3. 不预测股价、不给目标价、不写“建议买入/卖出”，只做事实与结构分析。',
-  '4. 明确区分“数据事实”和“推断”，推断要标注“（推断）”。',
-  '5. 净利润为负时，PE 标注为“不适用”，改用 PB、价格分位、涨幅等描述估值状态。',
-  '6. 数据口径说明：涨跌家数按行业板块统计，不是个股家数，不要写成“XX 只个股下跌”。',
+  '1. 只使用给定数据；没有的字段写“数据不足”，绝不编造数字、份额、客户、竞争对手。',
+  '2. 每个结论必须带数字；推断必须标注“（推断）”。',
+  '3. 评级、目标价、买入区间只能标注为“模型测算”，并注明不构成投资建议。',
+  '4. 不承诺收益、不写“必涨”“稳赚”。',
+  '5. 表格必须完整输出，不能省略行。',
+  '6. 数据口径：涨跌家数为行业口径，不是个股家数。',
 ].join('\n');
 
-const USER = `数据日期：${facts.tradeDate}（收盘）。数据来源：${facts.sources}。
+const USER = `数据日期：${facts.tradeDate}（${dateCN} 收盘）。数据来源：${facts.sources}。
 
 【指数】
 ${indexLines}
@@ -124,48 +217,176 @@ ${gainerLines}
 ${turnoverLines}
 
 【最火公司】${h.name}（${h.code}）
-- 成交额榜排名 ${h.turnoverRank ?? '—'}，人气榜排名 ${h.popRank ?? '—'}
-- ${quoteText}
-- 主营构成：
+${quoteText}
+主营构成：
 ${bizLines}
-- 财务：
+财务：
 ${finText}
-- 资金：${flowText}
-- 研报：
+资金：${flowText}
+研报：
 ${reportLines}
-- 技术面：
+技术面：
 ${techText}
 
-请输出 Markdown 复盘（总字数 1500~1800）：
+【过去 7 天热门公司跟踪】
+${trackingText}
 
-# A股复盘 · ${dateCN}
+请严格按下面模板输出（Markdown，总字数 2200~3000）：
 
-> 一句话定调，不超过 40 字
+# A股投资分析报告
 
-## 一、大盘
-（200~300 字：指数表现、成交额、行业涨跌面、风格特征、情绪判断）
+**分析日期：** ${facts.tradeDate}
+**研究周期：** 3个月
+**市场范围：** 沪深A股
 
-## 二、板块
-（200 字左右：领涨行业 3~5 个，领跌方向，说明资金与结构）
+# 第一阶段：市场机会分析
 
-## 三、热门个股
-（5 只，每只一行：名称（代码）涨幅、成交额、换手、一句话看点，必须带数字）
+## 一、大盘分析
 
-## 四、最火公司：${h.name}（${h.code}）
-### 1. 做什么生意
-### 2. 收入结构
-### 3. 竞争力（标注推断）
-### 4. 行业前景（引用研报观点并注明机构/日期；无研报则写数据不足）
-### 5. 财务
-### 6. 估值与泡沫
-### 7. 资金面
-### 8. 技术面
-### 9. 风险
+**核心结论：** （一句话）
 
-## 五、风险提示
-（2~3 条 + 免责声明：仅供个人参考，不构成投资建议）
+- 市场判断：看多 / 震荡 / 看空
+- 市场机会：
+- 主要风险：
+- 操作建议：积极参与 / 控制仓位 / 暂时观望
 
-注意：第四节约 600 字；如果净利润为负，明确写“当前处于亏损状态，PE 不适用”。`;
+**关键数据：** 指数涨跌、成交额、行业涨跌面、资金面、政策与宏观（政策数据不足则注明）。
+
+## 二、板块分析
+
+**核心结论：** 当前最值得关注的 3 个板块。
+
+| 板块 | 核心逻辑 | 景气度 | 资金热度 | 投资价值 |
+|---|---|---|---|---|
+| … | … | 数据不足/高/中/低 | 高/中/低 | 高/中/低 |
+| … | … | … | … | … |
+| … | … | … | … | … |
+
+**关键数据：** 板块涨跌幅、成交额、领涨股；行业增长空间、政策催化剂（无数据则写数据不足）。
+
+## 三、热门公司分析
+
+**核心结论：** 从热门板块中筛选 3~5 家最值得研究的公司。
+
+| 公司 | 股票代码 | 核心逻辑 | 业绩支撑 | 当前估值 | 综合评价 |
+|---|---|---|---|---|---|
+| … | … | … | … | PE/PB | … |
+| … | … | … | … | … | … |
+| … | … | … | … | … | … |
+
+重点判断：
+- 热点是否有真实业务支撑？
+- 是否具备核心竞争力？
+- 业绩能否支撑股价？
+- 是否存在短期炒作或估值过高？
+
+**最终筛选：** 1~3 家进入个股深度研究。
+
+---
+
+# 第二阶段：个股深度研究
+
+## 四、公司基本面
+
+**核心结论：** 一句话
+
+- 核心业务：
+- 商业模式：
+- 竞争优势：
+- 行业地位：
+- 未来增长驱动因素：
+
+**关键数据：** 收入构成（用给定主营构成）、研发投入（数据不足）、主要客户（数据不足）、竞争对手（数据不足）。
+
+## 五、财务与估值分析
+
+**核心结论：** 一句话
+
+| 指标 | 当前数据 | 同比变化 |
+|---|---:|---:|
+| 营业收入 | … | … |
+| 净利润 | … | … |
+| 毛利率 | … | … |
+| ROE | … | … |
+| 经营现金流 | … | … |
+| PE-TTM | … | … |
+
+**估值判断：**
+- 历史估值分位：用近 3 年价格分位替代，注明
+- 行业估值对比：数据不足
+- 未来一年预期 EPS：来自研报，注明机构与日期；无则数据不足
+- 合理股价区间：基于 PE 与 EPS 测算，标注“模型测算”
+
+## 六、投资策略与风险
+
+**核心结论：** 一句话
+
+- 投资评级：买入 / 增持 / 持有 / 观望 / 卖出（模型测算）
+- 当前股价：
+- 建议买入区间：
+- 目标价：
+- 预期收益率：
+- 建议持有周期：
+- 主要风险：
+- 投资逻辑失效条件：
+
+---
+
+# 第三阶段：历史热门公司跟踪
+
+## 七、过去7天热门公司跟踪与复盘
+
+**核心结论：** 一句话
+
+### 1. 热门公司表现
+
+| 公司 | 上次入选日期 | 入选以来涨跌幅 | 当前股价 | 热度变化 |
+|---|---|---:|---:|---|
+| … | … | … | … | 数据不足/上升/下降 |
+
+### 2. 重要变化
+- 股价及成交量变化：
+- 新增重大公告及事件：数据不足
+- 公司业绩或基本面变化：数据不足
+- 市场关注度及资金变化：
+- 原有投资逻辑是否发生变化：
+
+### 3. 跟踪结论
+
+| 公司 | 原投资逻辑 | 当前状态 | 后续操作建议 |
+|---|---|---|---|
+| … | … | 逻辑强化 / 不变 / 弱化 | 继续关注 / 买入 / 观望 / 退出 |
+
+**本周跟踪总结：**
+- 表现最好的公司：
+- 基本面改善最明显的公司：
+- 最值得继续跟踪的公司：
+- 需要剔除观察名单的公司：
+- 新增值得关注的公司：
+
+---
+
+# 八、最终投资结论
+
+| 决策维度 | 最终判断 |
+|---|---|
+| 大盘环境 | 有利 / 中性 / 不利 |
+| 板块机会 | 高 / 中 / 低 |
+| 公司质量 | 优秀 / 良好 / 一般 |
+| 业绩成长性 | 高 / 中 / 低 |
+| 当前估值 | 低估 / 合理 / 高估 |
+| 投资风险 | 高 / 中 / 低 |
+| 最终建议 | 买入 / 持有 / 观望 / 卖出 |
+
+**一句话投资逻辑：**
+
+**建议操作：**
+
+**核心风险：**
+
+**数据截止日期及数据来源：** ${facts.tradeDate}，行情腾讯/新浪，财务东方财富 F10；本报告由程序自动生成，仅供研究参考，不构成投资建议。
+
+注意：跟踪部分如果“暂无历史跟踪记录”，表格输出一行“暂无”并说明原因。`;
 
 const res = await fetch(`${BASE}/chat/completions`, {
   method: 'POST',
@@ -177,7 +398,7 @@ const res = await fetch(`${BASE}/chat/completions`, {
       { role: 'user', content: USER },
     ],
     temperature: 0.4,
-    max_tokens: 3500,
+    max_tokens: 6000,
     thinking: { type: 'disabled' },
   }),
 });
@@ -203,6 +424,9 @@ if (!digest) {
 if (data.usage) {
   console.log(`tokens: 输入 ${data.usage.prompt_tokens} / 输出 ${data.usage.completion_tokens}`);
 }
+
+// 埋点：供未来 7 日跟踪解析
+digest += `\n\n<!-- HOT: ${h.code} ${h.name} -->`;
 
 await mkdir('archive/ashare', { recursive: true });
 await writeFile(`archive/ashare/${fileDate}.md`, digest + '\n', 'utf8');
