@@ -235,10 +235,12 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
     `https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/ZYZBAjaxNew?type=0&code=${finCode}`
   ).catch(() => ({ data: [] }));
   const f = fin.data?.[0] || {};
+  const revenue = f.TOTALOPERATEREVE || 0;
+  const ocfRatio = f.JYXJLYYSR;
   const financials = {
     reportDate: (f.REPORT_DATE || '').slice(0, 10),
     reportType: f.REPORT_DATE_NAME,
-    revenueYi: yiFromWan((f.TOTALOPERATEREVE || 0) / 10000),
+    revenueYi: yiFromWan(revenue / 10000),
     revenueYoy: f.TOTALOPERATEREVETZ ?? null,
     netProfitYi: yiFromWan((f.PARENTNETPROFIT || 0) / 10000),
     netProfitYoy: f.PARENTNETPROFITTZ ?? null,
@@ -248,6 +250,8 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
     debtRatio: f.ZCFZL ?? null,
     eps: f.EPSJB ?? null,
     bps: f.BPS ?? null,
+    ocfYi: typeof ocfRatio === 'number' && revenue ? yiFromWan((ocfRatio * revenue) / 10000) : null,
+    ocfPerShare: f.MGJYXJJE ?? null,
   };
 
   const biz = await getJson(
