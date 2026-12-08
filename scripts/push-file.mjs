@@ -31,7 +31,7 @@ if (failure) {
   title = (process.argv[3] || (firstLine ? firstLine.replace(/^#\s*/, '') : 'A股复盘')).trim().slice(0, 60);
 }
 
-const content = md.length > 8000 ? `${md.slice(0, 8000)}\n\n…（内容过长已截断，全文见仓库 archive/）` : md;
+const content = md.length > 20000 ? `${md.slice(0, 20000)}\n\n…（内容过长已截断，全文见仓库 archive/）` : md;
 
 const provider = process.env.PUSH_PROVIDER || 'pushplus';
 let url;
