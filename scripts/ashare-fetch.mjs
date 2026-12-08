@@ -297,6 +297,44 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
     moneyFlow = null;
   }
 
+  // ---------- 新闻：7x24 快讯 + 财经要闻 ----------
+  const strip = (s) => String(s || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+  const bjTime = (d) =>
+    new Intl.DateTimeFormat('zh-CN', {
+      timeZone: 'Asia/Shanghai',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(d);
+
+  let news = [];
+  try {
+    const z = await getJson('https://zhibo.sina.com.cn/api/zhibo/feed?page=1&page_size=50&zhibo_id=152&tag_id=0');
+    news = (z.result?.data?.feed?.list || [])
+      .map((n) => ({ time: n.create_time?.slice(5, 16) || '', text: strip(n.rich_text) }))
+      .filter((x) => x.text && x.text.length > 8)
+      .slice(0, 20);
+  } catch (e) {
+    console.log('快讯获取失败：' + e.message);
+  }
+
+  let articles = [];
+  try {
+    const roll = await getJson('https://feed.mix.sina.com.cn/api/roll/get?pageid=153&lid=2516&k=&num=20&page=1');
+    articles = (roll.result?.data || [])
+      .map((a) => ({
+        time: bjTime(new Date(+a.ctime * 1000)),
+        title: strip(a.title),
+        intro: strip(a.intro || a.summary || '').slice(0, 120),
+      }))
+      .filter((x) => x.title)
+      .slice(0, 10);
+  } catch (e) {
+    console.log('要闻获取失败：' + e.message);
+  }
+
   const todayCN = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Shanghai',
     year: 'numeric',
@@ -315,6 +353,8 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
     skip: !isTradingDay && !process.env.FORCE,
     sources: '行情：腾讯/新浪；财务：东方财富 F10',
     indices,
+    news,
+    articles,
     breadth: upSectors + downSectors > 0 ? { upSectors, downSectors, note: '按行业涨跌统计' } : null,
     industries: industryTop,
     industryBottom,
