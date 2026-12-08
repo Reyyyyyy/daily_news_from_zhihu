@@ -186,6 +186,19 @@ const trackingText = tracking.length
       .join('\n')
   : '暂无历史跟踪记录（系统刚启用）';
 
+const hitText = Object.entries(facts.keywordHits || {})
+  .map(([k, v]) => `${k}×${v}`)
+  .join('、') || '无命中';
+
+const focusText =
+  (facts.focusNews || []).map((n) => `[${n.time}] ${n.text}`).join('\n') || '本期未检索到相关关键词新闻';
+
+const otherNewsText =
+  (facts.articles || [])
+    .slice(0, 10)
+    .map((a) => `[${a.time}] ${a.title}${a.intro ? `：${a.intro}` : ''}`)
+    .join('\n') || '数据不足';
+
 const newsText = [
   ...(facts.articles || []).map((a) => `[${a.time}] ${a.title}${a.intro ? `：${a.intro}` : ''}`),
   ...(facts.news || []).map((n) => `[${n.time}] ${n.text}`),
@@ -206,8 +219,11 @@ const SYSTEM = [
 
 const USER = `数据日期：${facts.tradeDate}（${dateCN} 收盘）。数据来源：${facts.sources}。
 
-【新闻与要闻】
-${newsText}
+【关键词定向命中】命中统计：${hitText}
+${focusText}
+
+【其他财经要闻】
+${otherNewsText}
 
 【指数】
 ${indexLines}
@@ -261,7 +277,7 @@ ${trackingText}
 - 受影响方向：行业板块；如涉及个股，只能引用给定榜单中的股票
 - 持续性：短期（1个月内）/ 中期（1~3个月）/ 长期，并说明理由
 
-（共 3~5 条，按对 A 股影响从大到小排序；如果新闻列表中没有某一类（比如内存价格），明确写“本期新闻未覆盖”，不要编造）
+（共 3~5 条，按对 A 股影响从大到小排序；优先分析“关键词定向命中”里的条目；如果某个关键词（比如内存）本期没有命中，明确写“本期未检索到相关新闻”，不要用旧记忆补充；如果新闻列表中没有某一类主题，写“本期新闻未覆盖”）
 
 **宏观主线小结：**
 - 政策面：
