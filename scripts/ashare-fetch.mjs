@@ -311,18 +311,18 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
 
   let news = [];
   try {
-    const z = await getJson('https://zhibo.sina.com.cn/api/zhibo/feed?page=1&page_size=50&zhibo_id=152&tag_id=0');
+    const z = await getJson('https://zhibo.sina.com.cn/api/zhibo/feed?page=1&page_size=100&zhibo_id=152&tag_id=0');
     news = (z.result?.data?.feed?.list || [])
       .map((n) => ({ time: n.create_time?.slice(5, 16) || '', text: strip(n.rich_text) }))
       .filter((x) => x.text && x.text.length > 8)
-      .slice(0, 20);
+      .slice(0, 40);
   } catch (e) {
     console.log('快讯获取失败：' + e.message);
   }
 
   let articles = [];
   try {
-    const roll = await getJson('https://feed.mix.sina.com.cn/api/roll/get?pageid=153&lid=2516&k=&num=20&page=1');
+    const roll = await getJson('https://feed.mix.sina.com.cn/api/roll/get?pageid=153&lid=2516&k=&num=50&page=1');
     articles = (roll.result?.data || [])
       .map((a) => ({
         time: bjTime(new Date(+a.ctime * 1000)),
@@ -330,9 +330,29 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
         intro: strip(a.intro || a.summary || '').slice(0, 120),
       }))
       .filter((x) => x.title)
-      .slice(0, 10);
+      .slice(0, 20);
   } catch (e) {
     console.log('要闻获取失败：' + e.message);
+  }
+
+  // ---------- 关键词定向：命中项优先送入模型 ----------
+  const KEYWORDS = [
+    '存储', '内存', '半导体', '芯片', '算力', '光模块', 'HBM',
+    '央行', '降准', '降息', '国常会', '财政部', '发改委', '证监会', '国务院',
+    '关税', '美联储', 'CPI', 'PPI', '汇率', '国债',
+    '房地产', '光伏', '锂', '稀土', '原油', '黄金', '出口',
+  ];
+  const allNews = [...articles.map((a) => ({ time: a.time, text: `${a.title}${a.intro ? `：${a.intro}` : ''}` })), ...news];
+  const focusNews = [];
+  const keywordHits = {};
+  for (const k of KEYWORDS) {
+    const hits = allNews.filter((n) => n.text.includes(k));
+    if (hits.length) keywordHits[k] = hits.length;
+  }
+  for (const item of allNews) {
+    if (KEYWORDS.some((k) => item.text.includes(k)) && !focusNews.some((f) => f.text === item.text)) {
+      focusNews.push(item);
+    }
   }
 
   const todayCN = new Intl.DateTimeFormat('en-CA', {
@@ -355,6 +375,8 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
     indices,
     news,
     articles,
+    focusNews: focusNews.slice(0, 15),
+    keywordHits,
     breadth: upSectors + downSectors > 0 ? { upSectors, downSectors, note: '按行业涨跌统计' } : null,
     industries: industryTop,
     industryBottom,
@@ -366,6 +388,6 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
   await mkdir('data', { recursive: true });
   await writeFile('data/ashare.json', JSON.stringify(facts, null, 2), 'utf8');
   console.log(`交易日 ${tradeDateStr}；指数 ${indices.map((i) => `${i.name}${i.pct}%`).join(' ')}`);
-  console.log(`行业上涨 ${upSectors} / 下跌 ${downSectors}；最火 ${hot.name}(${hot.code})`);
+  if (Object.keys(keywordHits).length) console.log('关键词命中：' + JSON.stringify(keywordHits));  console.log(`行业上涨 ${upSectors} / 下跌 ${downSectors}；最火 ${hot.name}(${hot.code})`);
   console.log('财务', JSON.stringify(financials));
 })();
