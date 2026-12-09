@@ -1,5 +1,5 @@
 // A 股数据抓取：行情走腾讯/新浪（境外可访问），财务走东方财富 F10
-import { writeFile, mkdir } from 'node:fs/promises';
+import { writeFile, mkdir, readFile, readdir } from 'node:fs/promises';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -167,24 +167,40 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
   }
 
   // ---------- 选“最火公司”：人气榜 ∩ 成交额榜 ----------
-  const turnoverByCode = new Map(turnover.map((s, i) => [s.code, { ...s, turnoverRank: i + 1 }]));
-  let hot = null;
-  if (popularity.length) {
-    const cand = popularity
-      .slice(0, 15)
-      .map((p) => {
-        const t = turnoverByCode.get(p.code);
-        return t ? { ...t, popRank: p.rank, score: p.rank + t.turnoverRank } : null;
-      })
-      .filter(Boolean)
-      .sort((a, b) => a.score - b.score);
-    hot = cand[0] || null;
+  // 最近 3 天已深度覆盖过的公司，避免连续重复
+  async function recentHotCodes(days = 3) {
+    try {
+      const files = (await readdir('archive/ashare'))
+        .filter((f) => /^\d{4}-\d{2}-\d{2}\.md$/.test(f))
+        .sort()
+        .slice(-days);
+      const codes = new Set();
+      for (const f of files) {
+        const md = await readFile(`archive/ashare/${f}`, 'utf8');
+        for (const m of md.matchAll(/<!-- (?:HOT|WATCH): ([^>]+) -->/g)) {
+          for (const part of m[1].split('|')) {
+            const mm = part.trim().match(/^(\d{6})\s+(.+)$/);
+            if (mm) codes.add(mm[1]);
+          }
+        }
+      }
+      return codes;
+    } catch {
+      return new Set();
+    }
   }
-  if (!hot) hot = turnover[0] || gainers[0];
+
+  const recent = await recentHotCodes(3);
+  const pool = turnover.slice(0, 8);
+  const hot = pool.find((s) => !recent.has(s.code)) || pool[0] || turnover[0] || gainers[0];
   if (!hot) {
     console.error('行情榜单为空，抓取失败');
     process.exit(1);
   }
+  const watch = turnover
+    .filter((s) => s.code !== hot.code)
+    .slice(0, 2)
+    .map((s) => ({ code: s.code, name: s.name }));
   hot.popRank = hot.popRank ?? null;
 
   // ---------- 个股快照与 K 线（腾讯） ----------
@@ -384,6 +400,7 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
     gainers,
     turnover,
     hotStock: { ...hot, quote, technical, financials, business, reports, moneyFlow },
+    watch,
   };
 
   await mkdir('data', { recursive: true });
