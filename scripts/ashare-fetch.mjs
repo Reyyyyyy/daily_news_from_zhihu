@@ -313,7 +313,7 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
     moneyFlow = null;
   }
 
-  // ---------- 新闻：7x24 快讯 + 财经要闻 ----------
+  // ---------- 新闻：东方财富快讯优先，新浪兜底 ----------
   const strip = (s) => String(s || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
   const bjTime = (d) =>
     new Intl.DateTimeFormat('zh-CN', {
@@ -326,14 +326,39 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
     }).format(d);
 
   let news = [];
-  try {
-    const z = await getJson('https://zhibo.sina.com.cn/api/zhibo/feed?page=1&page_size=100&zhibo_id=152&tag_id=0');
-    news = (z.result?.data?.feed?.list || [])
-      .map((n) => ({ time: n.create_time?.slice(5, 16) || '', text: strip(n.rich_text) }))
-      .filter((x) => x.text && x.text.length > 8)
-      .slice(0, 40);
-  } catch (e) {
-    console.log('快讯获取失败：' + e.message);
+  let newsSource = '';
+
+  for (const trace of [Date.now(), 1]) {
+    try {
+      const em = await getJson(
+        `https://np-listapi.eastmoney.com/comm/web/getFastNewsList?client=web&biz=web_news_col&fastColumn=102&pageSize=50&sortEnd=&pageIndex=1&req_trace=${trace}`
+      );
+      news = (em.data?.fastNewsList || [])
+        .map((n) => ({
+          time: (n.showTime || '').slice(5, 16),
+          text: strip(`${n.title}。${n.summary || ''}`),
+          stocks: n.stockList || [],
+        }))
+        .filter((x) => x.text.length > 10);
+      if (news.length) {
+        newsSource = '东方财富快讯';
+        break;
+      }
+    } catch (e) {
+      console.log('东财快讯获取失败：' + e.message);
+    }
+  }
+
+  if (!news.length) {
+    try {
+      const z = await getJson('https://zhibo.sina.com.cn/api/zhibo/feed?page=1&page_size=100&zhibo_id=152&tag_id=0');
+      news = (z.result?.data?.feed?.list || [])
+        .map((n) => ({ time: n.create_time?.slice(5, 16) || '', text: strip(n.rich_text), stocks: [] }))
+        .filter((x) => x.text && x.text.length > 8);
+      if (news.length) newsSource = '新浪快讯';
+    } catch (e) {
+      console.log('新浪快讯获取失败：' + e.message);
+    }
   }
 
   let articles = [];
@@ -391,6 +416,7 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
     sources: '行情：腾讯/新浪；财务：东方财富 F10',
     indices,
     news,
+    newsSource,
     articles,
     focusNews: focusNews.slice(0, 15),
     keywordHits,
@@ -406,6 +432,7 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
   await mkdir('data', { recursive: true });
   await writeFile('data/ashare.json', JSON.stringify(facts, null, 2), 'utf8');
   console.log(`交易日 ${tradeDateStr}；指数 ${indices.map((i) => `${i.name}${i.pct}%`).join(' ')}`);
-  if (Object.keys(keywordHits).length) console.log('关键词命中：' + JSON.stringify(keywordHits));  console.log(`行业上涨 ${upSectors} / 下跌 ${downSectors}；最火 ${hot.name}(${hot.code})`);
+  if (Object.keys(keywordHits).length) console.log('关键词命中：' + JSON.stringify(keywordHits));
+  console.log(`新闻：${news.length} 条（${newsSource || '无'}），要闻 ${articles.length} 条`);  console.log(`行业上涨 ${upSectors} / 下跌 ${downSectors}；最火 ${hot.name}(${hot.code})`);
   console.log('财务', JSON.stringify(financials));
 })();
