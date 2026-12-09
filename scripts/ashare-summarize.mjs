@@ -75,22 +75,37 @@ async function buildTracking() {
   const picks = new Map();
   for (const date of dates) {
     const md = await readFile(`archive/ashare/${date}.md`, 'utf8');
-    let code = null;
-    let name = '';
-    const marker = md.match(/<!-- HOT: (\d{6}) (.+?) -->/);
-    const heading = md.match(/## 四、最火公司：(.+?)（(\d{6})）/);
-    if (marker) {
-      code = marker[1];
-      name = marker[2];
-    } else if (heading) {
-      name = heading[1];
-      code = heading[2];
+    const add = (code, name) => {
+      if (!code || !name) return;
+      const prev = picks.get(code);
+      if (!prev || prev.date < date) picks.set(code, { code, name, date });
+    };
+
+    let marked = false;
+    for (const m of md.matchAll(/<!-- (?:HOT|WATCH): ([^>]+) -->/g)) {
+      for (const part of m[1].split('|')) {
+        const mm = part.trim().match(/^(\d{6})\s+(.+)$/);
+        if (mm) {
+          marked = true;
+          add(mm[1], mm[2].trim());
+        }
+      }
     }
-    if (code && !picks.has(code)) picks.set(code, { code, name, date });
+
+    // 同时从“热门公司分析”表格补录（覆盖早期无埋点的报告）
+    const start = md.indexOf('## 三、');
+    const end = md.indexOf('## 四、');
+    if (start >= 0 && end > start) {
+      for (const row of md.slice(start, end).split('\n')) {
+        const mm = row.match(/^\|\s*([^|]{2,24})\s*\|\s*(\d{6})\s*\|/);
+        if (mm) add(mm[2], mm[1].trim());
+      }
+    }
   }
 
+  const ordered = [...picks.values()].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 5);
   const out = [];
-  for (const p of [...picks.values()].slice(0, 3)) {
+  for (const p of ordered) {
     try {
       const q = await tencentQuote(p.code);
       const ks = await tencentKline(p.code);
@@ -215,6 +230,7 @@ const SYSTEM = [
   '6. 数据口径：涨跌家数为行业口径，不是个股家数。',
   '7. 新闻只能用给定列表，不得引入列表之外的新闻；不得编造政策文件、会议、价格数据。',
   '8. 新闻分析必须从宏观传导展开：政策/流动性/价格/供需 → 行业 → 公司，不能只罗列涨跌。',
+  '9. 每个二级标题（## 开头）下面第一行必须是结论，格式固定为：**核心结论：** 一句话；不超过 40 字，说人话，不堆术语。',  '10. 全文用大白话：短句、口语化，像跟朋友解释；必须用专业词时，后面用括号点一句白话解释（如“估值分位（现在的价格在历史上贵不贵）”）。',
 ].join('\n');
 
 const USER = `数据日期：${facts.tradeDate}（${dateCN} 收盘）。数据来源：${facts.sources}。
@@ -473,8 +489,13 @@ if (data.usage) {
   console.log(`tokens: 输入 ${data.usage.prompt_tokens} / 输出 ${data.usage.completion_tokens}`);
 }
 
+// 统一把“核心结论”转成红色结论行
+digest = digest.replace(/^\*\*核心结论：\*\*\s*(.+)$/gm, '<font color="warning">**结论：** $1</font>');
+
 // 埋点：供未来 7 日跟踪解析
 digest += `\n\n<!-- HOT: ${h.code} ${h.name} -->`;
+const watchMarkers = (facts.watch || []).map((w) => `${w.code} ${w.name}`).join(' | ');
+if (watchMarkers) digest += `\n<!-- WATCH: ${watchMarkers} -->`;
 
 await mkdir('archive/ashare', { recursive: true });
 await writeFile(`archive/ashare/${fileDate}.md`, digest + '\n', 'utf8');
