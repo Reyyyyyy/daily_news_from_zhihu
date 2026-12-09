@@ -313,7 +313,7 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
     moneyFlow = null;
   }
 
-  // ---------- 新闻：东方财富快讯优先，新浪兜底 ----------
+  // ---------- 新闻：同花顺 + 东方财富 + 新浪，多源合并 ----------
   const strip = (s) => String(s || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
   const bjTime = (d) =>
     new Intl.DateTimeFormat('zh-CN', {
@@ -325,41 +325,68 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
       hour12: false,
     }).format(d);
 
-  let news = [];
-  let newsSource = '';
+  const collected = [];
+  const sources = [];
 
-  for (const trace of [Date.now(), 1]) {
-    try {
-      const em = await getJson(
-        `https://np-listapi.eastmoney.com/comm/web/getFastNewsList?client=web&biz=web_news_col&fastColumn=102&pageSize=50&sortEnd=&pageIndex=1&req_trace=${trace}`
-      );
-      news = (em.data?.fastNewsList || [])
-        .map((n) => ({
-          time: (n.showTime || '').slice(5, 16),
-          text: strip(`${n.title}。${n.summary || ''}`),
-          stocks: n.stockList || [],
-        }))
-        .filter((x) => x.text.length > 10);
-      if (news.length) {
-        newsSource = '东方财富快讯';
-        break;
-      }
-    } catch (e) {
-      console.log('东财快讯获取失败：' + e.message);
+  try {
+    const ths = await getJson('https://news.10jqka.com.cn/tapp/news/push/stock/?page=1&tag=&track=website&pagesize=50');
+    const items = (ths.data?.list || [])
+      .map((n) => ({
+        time: bjTime(new Date(+n.ctime * 1000)),
+        text: strip(`${n.title}。${n.digest || ''}`),
+        stocks: (n.stock || []).map((s) => (s && s.code ? String(s.code) : '')).filter(Boolean),
+      }))
+      .filter((x) => x.text.length > 10);
+    if (items.length) {
+      collected.push(...items);
+      sources.push('同花顺');
     }
+  } catch (e) {
+    console.log('同花顺快讯失败：' + e.message);
   }
 
-  if (!news.length) {
-    try {
-      const z = await getJson('https://zhibo.sina.com.cn/api/zhibo/feed?page=1&page_size=100&zhibo_id=152&tag_id=0');
-      news = (z.result?.data?.feed?.list || [])
-        .map((n) => ({ time: n.create_time?.slice(5, 16) || '', text: strip(n.rich_text), stocks: [] }))
-        .filter((x) => x.text && x.text.length > 8);
-      if (news.length) newsSource = '新浪快讯';
-    } catch (e) {
-      console.log('新浪快讯获取失败：' + e.message);
+  try {
+    const em = await getJson(
+      `https://np-listapi.eastmoney.com/comm/web/getFastNewsList?client=web&biz=web_news_col&fastColumn=102&pageSize=50&sortEnd=&pageIndex=1&req_trace=${Date.now()}`
+    );
+    const items = (em.data?.fastNewsList || [])
+      .map((n) => ({
+        time: (n.showTime || '').slice(5, 16),
+        text: strip(`${n.title}。${n.summary || ''}`),
+        stocks: n.stockList || [],
+      }))
+      .filter((x) => x.text.length > 10);
+    if (items.length) {
+      collected.push(...items);
+      sources.push('东方财富');
     }
+  } catch (e) {
+    console.log('东财快讯失败：' + e.message);
   }
+
+  try {
+    const z = await getJson('https://zhibo.sina.com.cn/api/zhibo/feed?page=1&page_size=100&zhibo_id=152&tag_id=0');
+    const items = (z.result?.data?.feed?.list || [])
+      .map((n) => ({ time: n.create_time?.slice(5, 16) || '', text: strip(n.rich_text), stocks: [] }))
+      .filter((x) => x.text && x.text.length > 8);
+    if (items.length) {
+      collected.push(...items);
+      sources.push('新浪');
+    }
+  } catch (e) {
+    console.log('新浪快讯失败：' + e.message);
+  }
+
+  const seen = new Set();
+  const news = [];
+  for (const item of collected) {
+    const key = item.text.slice(0, 24);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    news.push(item);
+    if (news.length >= 60) break;
+  }
+  const newsSource = sources.join('+');
 
   let articles = [];
   try {
