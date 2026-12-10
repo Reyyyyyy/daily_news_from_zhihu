@@ -57,22 +57,23 @@ async function tencentKline(code) {
   return (node.qfqday || node.day || []).map((a) => ({ date: a[0], close: +a[2] }));
 }
 
-// ---------- 过去 7 天热门公司跟踪 ----------
+// ---------- 过去 7 天热门公司跟踪 + 历史预测复盘 ----------
 async function buildTracking() {
   let files = [];
   try {
     files = await readdir('archive/ashare');
   } catch {
-    return [];
+    return { list: [], reviews: [] };
   }
   const dates = files
     .filter((f) => /^\d{4}-\d{2}-\d{2}\.md$/.test(f))
     .map((f) => f.slice(0, 10))
     .filter((x) => x < facts.tradeDate)
     .sort()
-    .slice(-7);
+    .slice(-10);
 
   const picks = new Map();
+  const preds = [];
   for (const date of dates) {
     const md = await readFile(`archive/ashare/${date}.md`, 'utf8');
     const add = (code, name) => {
@@ -81,14 +82,10 @@ async function buildTracking() {
       if (!prev || prev.date < date) picks.set(code, { code, name, date });
     };
 
-    let marked = false;
     for (const m of md.matchAll(/<!-- (?:HOT|WATCH): ([^>]+) -->/g)) {
       for (const part of m[1].split('|')) {
         const mm = part.trim().match(/^(\d{6})\s+(.+)$/);
-        if (mm) {
-          marked = true;
-          add(mm[1], mm[2].trim());
-        }
+        if (mm) add(mm[1], mm[2].trim());
       }
     }
 
@@ -101,30 +98,57 @@ async function buildTracking() {
         if (mm) add(mm[2], mm[1].trim());
       }
     }
+
+    for (const m of md.matchAll(
+      /<!-- PRED: (\d{6})\s+(\S+)\s+(up|flat|down)\s+([\d.]+)\s+([\d.]+)\s+(\d{4}-\d{2}-\d{2})\s*-->/g
+    )) {
+      preds.push({ code: m[1], name: m[2], dir: m[3], low: +m[4], high: +m[5], date: m[6] });
+    }
   }
 
   const ordered = [...picks.values()].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 5);
-  const out = [];
+  const list = [];
   for (const p of ordered) {
     try {
       const q = await tencentQuote(p.code);
       const ks = await tencentKline(p.code);
       const base = [...ks].reverse().find((k) => k.date <= p.date) || ks[0];
       const last = ks[ks.length - 1];
-      out.push({
+      const closes = ks.map((k) => k.close);
+      const ma20 = closes.length >= 20 ? closes.slice(-20).reduce((a, b) => a + b, 0) / 20 : null;
+      const chg20 = closes.length > 20 ? +(((last.close / closes[closes.length - 21]) - 1) * 100).toFixed(2) : null;
+      list.push({
         ...p,
         price: q?.price ?? null,
         pctToday: q?.pct ?? null,
         turnover: q?.turnover ?? null,
+        pe: q?.pe ?? null,
+        pb: q?.pb ?? null,
         selClose: base?.close ?? null,
         changeSince: base && q ? +(((q.price / base.close) - 1) * 100).toFixed(2) : null,
-        highSince: base && last ? +(((last.close / base.close) - 1) * 100).toFixed(2) : null,
+        ma20,
+        chg20,
       });
     } catch {
-      out.push({ ...p, price: null });
+      list.push({ ...p, price: null });
     }
   }
-  return out;
+
+  const reviews = [];
+  for (const p of preds.slice(-8)) {
+    try {
+      const ks = await tencentKline(p.code);
+      const base = [...ks].reverse().find((k) => k.date <= p.date);
+      const last = ks[ks.length - 1];
+      if (!base || !last) continue;
+      const actual = +(((last.close / base.close) - 1) * 100).toFixed(2);
+      const hit = p.dir === 'up' ? actual > 2 : p.dir === 'down' ? actual < -2 : Math.abs(actual) <= 2;
+      reviews.push({ ...p, actual, hit });
+    } catch {
+      /* 忽略单个失败 */
+    }
+  }
+  return { list, reviews };
 }
 
 const tracking = await buildTracking();
@@ -192,14 +216,29 @@ const breadthText = facts.breadth
   ? `行业层面 ${facts.breadth.upSectors} 个上涨、${facts.breadth.downSectors} 个下跌（${facts.breadth.note}）`
   : '数据不足';
 
-const trackingText = tracking.length
-  ? tracking
+const dirCN = (d) => (d === 'up' ? '上涨' : d === 'down' ? '下跌' : '震荡');
+const tracked = tracking.list;
+
+const trackingText = tracked.length
+  ? tracked
       .map(
         (x) =>
-          `${x.name}(${x.code}) 入选日 ${x.date}，入选以来 ${pct(x.changeSince)}，现价 ${x.price ?? '—'}，今日 ${pct(x.pctToday)}，换手 ${x.turnover ?? '—'}%`
+          `${x.name}(${x.code}) 入选日 ${x.date}，入选以来 ${pct(x.changeSince)}，现价 ${x.price ?? '—'}，今日 ${pct(x.pctToday)}，换手 ${x.turnover ?? '—'}%，PE ${x.pe ?? '—'}，PB ${x.pb ?? '—'}，近20日 ${pct(x.chg20)}，MA20 ${x.ma20?.toFixed?.(2) ?? '—'}`
       )
       .join('\n')
   : '暂无历史跟踪记录（系统刚启用）';
+
+const reviewText = tracking.reviews.length
+  ? tracking.reviews
+      .map(
+        (r) =>
+          `${r.date} 预测 ${r.name}(${r.code}) ${dirCN(r.dir)}（区间 ${r.low}~${r.high}）→ 至今实际 ${pct(r.actual)} → ${r.hit ? '命中' : '未命中'}`
+      )
+      .join('\n')
+  : '暂无历史预测可复盘';
+
+const reviewHits = tracking.reviews.filter((r) => r.hit).length;
+const reviewTotal = tracking.reviews.length;
 
 const hitText = Object.entries(facts.keywordHits || {})
   .map(([k, v]) => `${k}×${v}`)
@@ -232,6 +271,8 @@ const SYSTEM = [
   '8. 新闻分析必须从宏观传导展开：政策/流动性/价格/供需 → 行业 → 公司，不能只罗列涨跌。',
   '9. 每个二级标题（## 开头）下面第一行必须是结论，格式 **核心结论：** …；结论不能是几个点的罗列，必须是一条完整的因果链：因为什么 → 所以影响什么 → 对 A 股/板块意味着什么。80 字以内，用大白话。示例：好——“美联储今晚大概率加息，全球资金变贵，科技股先被卖，A 股半导体今天承压；但存储涨价是独立消息，相关公司反而有支撑。” 坏——“美联储加息概率 94.9%，科技股被压着，A 股结构分化。”',  '10. 全文用大白话：短句、口语化，像跟朋友解释；必须用专业词时，后面用括号点一句白话解释（如“估值分位（现在的价格在历史上贵不贵）”）。',
   '11. 禁止使用这些抽象词（包括“分化”二字）：缩量、分化、结构性行情、存量博弈、风险偏好、估值消化、资金抱团、承压、靴子落地、博弈。要换成具体事实，例如不写“指数缩量分化”，写“两市成交 1.2 万亿，比昨天少 3000 亿；上证跌 0.1%，科创50 涨 1.1%”。',
+  '12. 股价预测必须基于政策、经济、新闻热点和当前价格位置（MA20、近 20 日涨跌），给区间不给单点，不承诺收益；预测复盘必须用实际涨跌数据说话，如实承认错误。',
+  '13. 不要在报告里复述要求、说明口径或解释写作过程（例如“要求：以上判断结合了…”），只输出报告正文。',
 ].join('\n');
 
 const hasNews = !!(facts.news?.length || facts.articles?.length);
@@ -301,6 +342,10 @@ ${techText}
 
 【过去 7 天热门公司跟踪】
 ${trackingText}
+
+【历史预测复盘】
+${reviewText}
+命中统计：${reviewHits}/${reviewTotal}
 
 请严格按下面模板输出（Markdown，总字数 2600~3400）：
 
@@ -435,6 +480,22 @@ ${zeroSection}# 第一阶段：市场机会分析
 - 需要剔除观察名单的公司：
 - 新增值得关注的公司：
 
+### 4. 未来 1 个月股价预测
+
+| 公司 | 当前价 | 判断 | 预测区间 | 主要依据（政策/行业/新闻） | 主要风险 |
+|---|---|---|---|---|---|
+| … | … | 上涨 / 震荡 / 下跌 | 低~高 | … | … |
+
+要求：判断必须结合政策、经济、新闻热点和当前价格位置（MA20、近 20 日涨跌），给出区间而不是单点；不承诺收益。
+
+### 5. 预测复盘与经验
+
+| 预测日期 | 公司 | 原判断 | 实际涨跌 | 是否命中 | 偏差原因 |
+|---|---|---|---|---|---|
+| … | … | 上涨/震荡/下跌 | … | 命中/未命中 | … |
+
+**预测经验总结：** 命中率 X/Y；用 2~3 句话总结哪些判断对了、哪些错了、下次应该怎么改。
+
 ---
 
 # 八、最终投资结论
@@ -456,6 +517,12 @@ ${zeroSection}# 第一阶段：市场机会分析
 **核心风险：**
 
 **数据截止日期及数据来源：** ${facts.tradeDate}，行情腾讯/新浪，财务东方财富 F10；本报告由程序自动生成，仅供研究参考，不构成投资建议。
+
+最后另起一行，输出一个 json 代码块（不会展示给用户，只用于存档），格式：
+\`\`\`json
+[{"code":"300308","name":"中际旭创","direction":"up","low":380,"high":430,"reason":"一句话依据"}]
+\`\`\`
+direction 只能是 up / flat / down；覆盖上面预测表里的每一家公司。
 
 注意：跟踪部分如果“暂无历史跟踪记录”，表格输出一行“暂无”并说明原因。`;
 
@@ -501,10 +568,27 @@ digest = digest.replace(/^\*\*核心结论：\*\*\s*(.+)$/gm, '<font color="warn
 // 兜底替换少量抽象词
 digest = digest.replace(/出现分化/g, '涨跌不一').replace(/分化明显/g, '涨跌差别明显');
 
+// 解析模型给出的预测 JSON，并从正文中移除
+let preds = [];
+const jsonMatch = digest.match(/```json\s*([\s\S]*?)```/i);
+if (jsonMatch) {
+  try {
+    preds = (JSON.parse(jsonMatch[1]) || []).filter(
+      (p) => p && /^\d{6}$/.test(String(p.code)) && ['up', 'flat', 'down'].includes(p.direction)
+    );
+  } catch {
+    preds = [];
+  }
+  digest = digest.replace(jsonMatch[0], '').trim();
+}
+
 // 埋点：供未来 7 日跟踪解析
 digest += `\n\n<!-- HOT: ${h.code} ${h.name} -->`;
 const watchMarkers = (facts.watch || []).map((w) => `${w.code} ${w.name}`).join(' | ');
 if (watchMarkers) digest += `\n<!-- WATCH: ${watchMarkers} -->`;
+for (const p of preds.slice(0, 6)) {
+  digest += `\n<!-- PRED: ${p.code} ${p.name} ${p.direction} ${Number(p.low) || 0} ${Number(p.high) || 0} ${fileDate} -->`;
+}
 
 await mkdir('archive/ashare', { recursive: true });
 await writeFile(`archive/ashare/${fileDate}.md`, digest + '\n', 'utf8');
