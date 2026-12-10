@@ -49,12 +49,40 @@ async function tencentQuote(code) {
 
 async function tencentKline(code) {
   const res = await fetch(
-    `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${secid(code)},day,,,80,qfq`,
+    `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${secid(code)},day,,,800,qfq`,
     { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(20000) }
   );
   const j = await res.json();
   const node = j.data?.[secid(code)] || {};
   return (node.qfqday || node.day || []).map((a) => ({ date: a[0], close: +a[2] }));
+}
+
+async function finOf(code) {
+  const finCode = `${/^6/.test(code) ? 'SH' : 'SZ'}${code}`;
+  const res = await fetch(
+    `https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/ZYZBAjaxNew?type=0&code=${finCode}`,
+    { headers: { 'User-Agent': UA, Referer: 'https://emweb.securities.eastmoney.com/' }, signal: AbortSignal.timeout(20000) }
+  );
+  const j = JSON.parse(await res.text());
+  const f = j.data?.[0] || {};
+  return {
+    reportDate: (f.REPORT_DATE || '').slice(0, 10),
+    revenueYoy: f.TOTALOPERATEREVETZ ?? null,
+    netProfitYoy: f.PARENTNETPROFITTZ ?? null,
+    grossMargin: f.XSMLL ?? null,
+    roe: f.ROEJQ ?? null,
+  };
+}
+
+async function flowOf(code) {
+  const res = await fetch(
+    `https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssi_ssfx_flzjtj?daima=${secid(code)}`,
+    { headers: { 'User-Agent': UA, Referer: 'https://finance.sina.com.cn/' }, signal: AbortSignal.timeout(20000) }
+  );
+  const j = JSON.parse(await res.text());
+  const inflow = (+j.r0_in || 0) + (+j.r1_in || 0);
+  const outflow = (+j.r0_out || 0) + (+j.r1_out || 0);
+  return Math.round(((inflow - outflow) / 1e8) * 100) / 100;
 }
 
 // ---------- 过去 7 天热门公司跟踪 + 历史预测复盘 ----------
@@ -110,13 +138,27 @@ async function buildTracking() {
   const list = [];
   for (const p of ordered) {
     try {
-      const q = await tencentQuote(p.code);
-      const ks = await tencentKline(p.code);
+      const [q, ks, fin, flow] = await Promise.all([
+        tencentQuote(p.code).catch(() => null),
+        tencentKline(p.code).catch(() => []),
+        finOf(p.code).catch(() => null),
+        flowOf(p.code).catch(() => null),
+      ]);
+      if (!ks.length) {
+        list.push({ ...p, price: q?.price ?? null });
+        continue;
+      }
       const base = [...ks].reverse().find((k) => k.date <= p.date) || ks[0];
       const last = ks[ks.length - 1];
       const closes = ks.map((k) => k.close);
       const ma20 = closes.length >= 20 ? closes.slice(-20).reduce((a, b) => a + b, 0) / 20 : null;
-      const chg20 = closes.length > 20 ? +(((last.close / closes[closes.length - 21]) - 1) * 100).toFixed(2) : null;
+      const chg = (n) =>
+        closes.length > n ? +(((last.close / closes[closes.length - 1 - n]) - 1) * 100).toFixed(2) : null;
+      const pct3y = Math.round((closes.filter((c) => c < last.close).length / closes.length) * 100);
+      const newsHit = (facts.news || [])
+        .filter((n) => n.text.includes(p.name))
+        .slice(0, 2)
+        .map((n) => n.text.slice(0, 50));
       list.push({
         ...p,
         price: q?.price ?? null,
@@ -127,7 +169,14 @@ async function buildTracking() {
         selClose: base?.close ?? null,
         changeSince: base && q ? +(((q.price / base.close) - 1) * 100).toFixed(2) : null,
         ma20,
-        chg20,
+        distMa20: ma20 && q ? +(((q.price / ma20) - 1) * 100).toFixed(2) : null,
+        chg5: chg(5),
+        chg20: chg(20),
+        chg60: chg(60),
+        pct3y,
+        fin,
+        flow,
+        newsHit,
       });
     } catch {
       list.push({ ...p, price: null });
@@ -223,7 +272,7 @@ const trackingText = tracked.length
   ? tracked
       .map(
         (x) =>
-          `${x.name}(${x.code}) 入选日 ${x.date}，入选以来 ${pct(x.changeSince)}，现价 ${x.price ?? '—'}，今日 ${pct(x.pctToday)}，换手 ${x.turnover ?? '—'}%，PE ${x.pe ?? '—'}，PB ${x.pb ?? '—'}，近20日 ${pct(x.chg20)}，MA20 ${x.ma20?.toFixed?.(2) ?? '—'}`
+          `${x.name}(${x.code})｜入选${x.date}｜现价${x.price ?? '—'}（今日${pct(x.pctToday)}）｜入选以来${pct(x.changeSince)}｜PE ${x.pe ?? '—'} PB ${x.pb ?? '—'}｜3年价格分位${x.pct3y ?? '—'}%｜三季报营收${pct(x.fin?.revenueYoy)}、净利${pct(x.fin?.netProfitYoy)}、ROE ${x.fin?.roe ?? '—'}%｜主力净流入${x.flow ?? '—'}亿｜MA20 ${x.ma20?.toFixed?.(2) ?? '—'}（偏离${pct(x.distMa20)}）｜近5日${pct(x.chg5)}、近20日${pct(x.chg20)}、近60日${pct(x.chg60)}｜相关新闻：${x.newsHit?.join('；') || '无'}`
       )
       .join('\n')
   : '暂无历史跟踪记录（系统刚启用）';
@@ -347,7 +396,7 @@ ${trackingText}
 ${reviewText}
 命中统计：${reviewHits}/${reviewTotal}
 
-请严格按下面模板输出（Markdown，总字数 2600~3400）：
+请严格按下面模板输出（Markdown，总字数 3000~4000）：
 
 # A股投资分析报告
 
@@ -482,11 +531,19 @@ ${zeroSection}# 第一阶段：市场机会分析
 
 ### 4. 未来 1 个月股价预测
 
-| 公司 | 当前价 | 判断 | 预测区间 | 主要依据（政策/行业/新闻） | 主要风险 |
-|---|---|---|---|---|---|
-| … | … | 上涨 / 震荡 / 下跌 | 低~高 | … | … |
+（每家公司一个小节，覆盖跟踪表里的公司；依据至少 4 条，每条都要带具体数字）
 
-要求：判断必须结合政策、经济、新闻热点和当前价格位置（MA20、近 20 日涨跌），给出区间而不是单点；不承诺收益。
+**公司名（代码）**
+- 现价 X｜判断：上涨 / 震荡 / 下跌｜预测区间 X~Y
+- 依据①基本面：营收增速、净利增速、ROE、毛利率
+- 依据②估值：PE、PB、近 3 年价格分位，和业绩增速是否匹配
+- 依据③资金与技术：主力净流入、MA20 偏离、近 5/20/60 日涨跌
+- 依据④新闻/政策：引用给定新闻，说明它怎么影响这家公司
+- 关键价位：支撑 X（依据）、压力 Y（依据）
+- 触发条件：出现什么情况要改这个判断（例如站上 MA20 且订单落地→上调）
+- 主要风险：
+
+判断必须结合政策、经济、新闻热点和价格位置，给区间不给单点，不承诺收益。
 
 ### 5. 预测复盘与经验
 
