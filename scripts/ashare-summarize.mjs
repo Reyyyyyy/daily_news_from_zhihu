@@ -85,6 +85,62 @@ async function flowOf(code) {
   return Math.round(((inflow - outflow) / 1e8) * 100) / 100;
 }
 
+const SECTOR_MAP = [
+  { code: 'sh000935', name: '中证信息', kw: ['电子', '计算机', '通信', '传媒', '半导体', '软件', '信息'] },
+  { code: 'sh000933', name: '中证医药', kw: ['医药', '生物', '医疗'] },
+  { code: 'sh000934', name: '中证金融', kw: ['银行', '保险', '证券', '金融'] },
+  { code: 'sh000932', name: '中证消费', kw: ['食品', '饮料', '农业', '酒', '消费'] },
+  { code: 'sh000931', name: '中证可选', kw: ['汽车', '家电', '旅游', '商贸', '零售', '家居'] },
+  { code: 'sh000928', name: '中证能源', kw: ['煤炭', '石油', '油气', '能源'] },
+  { code: 'sh000929', name: '中证材料', kw: ['化工', '钢铁', '有色', '建材', '材料'] },
+  { code: 'sh000930', name: '中证工业', kw: ['机械', '电气', '军工', '建筑', '交运', '电力设备', '工业'] },
+  { code: 'sh000936', name: '中证电信', kw: ['电信'] },
+  { code: 'sh000937', name: '中证公用', kw: ['电力', '燃气', '水务', '公用'] },
+];
+
+async function industryOf(code) {
+  const c = `${/^6/.test(code) ? 'SH' : 'SZ'}${code}`;
+  const res = await fetch(
+    `https://emweb.securities.eastmoney.com/PC_HSF10/CompanySurvey/PageAjax?code=${c}`,
+    { headers: { 'User-Agent': UA, Referer: 'https://emweb.securities.eastmoney.com/' }, signal: AbortSignal.timeout(20000) }
+  );
+  const j = JSON.parse(await res.text());
+  const name = j.jbzl?.[0]?.EM2016 || '';
+  const hit = SECTOR_MAP.find((s) => s.kw.some((k) => name.includes(k)));
+  return { industry: name, index: hit || null };
+}
+
+async function klineBySec(sec) {
+  const res = await fetch(
+    `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${sec},day,,,120,qfq`,
+    { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(20000) }
+  );
+  const j = await res.json();
+  const node = j.data?.[sec] || {};
+  return (node.qfqday || node.day || []).map((a) => ({ date: a[0], close: +a[2] }));
+}
+
+async function lhbOf(code) {
+  const url = `https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_DAILYBILLBOARD_DETAILSNEW&columns=ALL&filter=(SECURITY_CODE%3D%22${code}%22)&pageNumber=1&pageSize=3&sortColumns=TRADE_DATE&sortTypes=-1&source=WEB&client=WEB`;
+  const res = await fetch(url, {
+    headers: { 'User-Agent': UA, Referer: 'https://data.eastmoney.com/' },
+    signal: AbortSignal.timeout(20000),
+  });
+  const j = JSON.parse(await res.text());
+  const rows = j.result?.data || [];
+  if (!rows.length) return null;
+  const latest = rows[0];
+  const date = (latest.TRADE_DATE || '').slice(0, 10);
+  const days = Math.round((new Date(facts.tradeDate) - new Date(date)) / 86400000);
+  if (days > 60) return null;
+  return {
+    date,
+    days,
+    netYi: latest.BILLBOARD_NET_AMT ? Math.round((latest.BILLBOARD_NET_AMT / 1e8) * 100) / 100 : null,
+    explain: latest.EXPLAIN || latest.EXPLANATION || '',
+  };
+}
+
 // ---------- 过去 7 天热门公司跟踪 + 历史预测复盘 ----------
 async function buildTracking() {
   let files = [];
@@ -138,11 +194,13 @@ async function buildTracking() {
   const list = [];
   for (const p of ordered) {
     try {
-      const [q, ks, fin, flow] = await Promise.all([
+      const [q, ks, fin, flow, ind, lhb] = await Promise.all([
         tencentQuote(p.code).catch(() => null),
         tencentKline(p.code).catch(() => []),
         finOf(p.code).catch(() => null),
         flowOf(p.code).catch(() => null),
+        industryOf(p.code).catch(() => null),
+        lhbOf(p.code).catch(() => null),
       ]);
       if (!ks.length) {
         list.push({ ...p, price: q?.price ?? null });
@@ -159,6 +217,18 @@ async function buildTracking() {
         .filter((n) => n.text.includes(p.name))
         .slice(0, 2)
         .map((n) => n.text.slice(0, 50));
+
+      let industryPct = null;
+      if (ind?.index) {
+        try {
+          const iks = await klineBySec(ind.index.code);
+          const ib = [...iks].reverse().find((k) => k.date <= p.date);
+          const il = iks[iks.length - 1];
+          if (ib && il) industryPct = +(((il.close / ib.close) - 1) * 100).toFixed(2);
+        } catch {
+          industryPct = null;
+        }
+      }
       list.push({
         ...p,
         price: q?.price ?? null,
@@ -177,6 +247,10 @@ async function buildTracking() {
         fin,
         flow,
         newsHit,
+        industry: ind?.industry || null,
+        industryIndex: ind?.index?.name || null,
+        industryPct,
+        lhb,
       });
     } catch {
       list.push({ ...p, price: null });
@@ -272,7 +346,7 @@ const trackingText = tracked.length
   ? tracked
       .map(
         (x) =>
-          `${x.name}(${x.code})｜入选${x.date}｜现价${x.price ?? '—'}（今日${pct(x.pctToday)}）｜入选以来${pct(x.changeSince)}｜PE ${x.pe ?? '—'} PB ${x.pb ?? '—'}｜3年价格分位${x.pct3y ?? '—'}%｜三季报营收${pct(x.fin?.revenueYoy)}、净利${pct(x.fin?.netProfitYoy)}、ROE ${x.fin?.roe ?? '—'}%｜主力净流入${x.flow ?? '—'}亿｜MA20 ${x.ma20?.toFixed?.(2) ?? '—'}（偏离${pct(x.distMa20)}）｜近5日${pct(x.chg5)}、近20日${pct(x.chg20)}、近60日${pct(x.chg60)}｜相关新闻：${x.newsHit?.join('；') || '无'}`
+          `${x.name}(${x.code})｜入选${x.date}｜现价${x.price ?? '—'}（今日${pct(x.pctToday)}）｜入选以来${pct(x.changeSince)}｜PE ${x.pe ?? '—'} PB ${x.pb ?? '—'}｜3年价格分位${x.pct3y ?? '—'}%｜三季报营收${pct(x.fin?.revenueYoy)}、净利${pct(x.fin?.netProfitYoy)}、ROE ${x.fin?.roe ?? '—'}%｜主力净流入${x.flow ?? '—'}亿｜MA20 ${x.ma20?.toFixed?.(2) ?? '—'}（偏离${pct(x.distMa20)}）｜近5日${pct(x.chg5)}、近20日${pct(x.chg20)}、近60日${pct(x.chg60)}｜行业${x.industry || '—'}${x.industryIndex ? `（${x.industryIndex}同期${pct(x.industryPct)}）` : ''}｜龙虎榜${x.lhb ? `：${x.lhb.date}净买${x.lhb.netYi}亿（${x.lhb.explain}）` : '：近60日无'}｜相关新闻：${x.newsHit?.join('；') || '无'}`
       )
       .join('\n')
   : '暂无历史跟踪记录（系统刚启用）';
@@ -396,7 +470,7 @@ ${trackingText}
 ${reviewText}
 命中统计：${reviewHits}/${reviewTotal}
 
-请严格按下面模板输出（Markdown，总字数 3000~4000）：
+请严格按下面模板输出（Markdown，总字数 3200~4200）：
 
 # A股投资分析报告
 
@@ -539,6 +613,7 @@ ${zeroSection}# 第一阶段：市场机会分析
 - 依据②估值：PE、PB、近 3 年价格分位，和业绩增速是否匹配
 - 依据③资金与技术：主力净流入、MA20 偏离、近 5/20/60 日涨跌
 - 依据④新闻/政策：引用给定新闻，说明它怎么影响这家公司
+- 依据⑤行业与龙虎榜：所属行业指数同期涨跌 vs 个股（判断是个股问题还是板块问题）；龙虎榜有无机构/游资进出
 - 关键价位：支撑 X（依据）、压力 Y（依据）
 - 触发条件：出现什么情况要改这个判断（例如站上 MA20 且订单落地→上调）
 - 主要风险：
