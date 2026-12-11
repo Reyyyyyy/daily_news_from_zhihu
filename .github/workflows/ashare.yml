@@ -1,10 +1,7 @@
 name: A股复盘
 
 on:
-  schedule:
-    # 10:00 UTC = 18:00 北京时间；10:30 为 GitHub 侧的兜底
-    - cron: '0 10 * * *'
-    - cron: '30 10 * * *'
+  # 只由 Cloudflare 定时器在 18:00 触发；GitHub 自带 schedule 会随机延迟到上午，已移除
   workflow_dispatch:
     inputs:
       force:
