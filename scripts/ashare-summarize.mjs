@@ -412,6 +412,8 @@ const zeroSection = hasNews
 - 事实：时间 + 发生了什么（只用给定新闻，不补充）
 - 传导链条：这条新闻怎么影响行业和公司（用白话讲清楚因果）
 - 受影响方向：行业板块；如涉及个股，只能引用给定榜单中的股票
+- 受影响个股：1~2 只（只能从涨幅榜、成交额榜、跟踪表里选），写清是利好还是利空、为什么
+- 短期预测（1个月）：名称（代码）+ 上涨/震荡/下跌 + 区间 + 一句话依据
 - 持续性：短期（1个月内）/ 中期（1~3个月）/ 长期，并说明理由
 
 （共 3~5 条，按对 A 股影响从大到小排序；优先写“关键词定向命中”里的条目；只写有新闻支撑的事件，没有的主题直接略过）
@@ -655,7 +657,7 @@ ${zeroSection}# 第一阶段：市场机会分析
 \`\`\`json
 [{"code":"300308","name":"中际旭创","direction":"up","low":380,"high":430,"reason":"一句话依据"}]
 \`\`\`
-direction 只能是 up / flat / down；覆盖上面预测表里的每一家公司。
+direction 只能是 up / flat / down；覆盖上面所有做出预测的股票（跟踪预测表 + 第零阶段受影响个股），按代码去重。
 
 注意：跟踪部分如果“暂无历史跟踪记录”，表格输出一行“暂无”并说明原因。`;
 
@@ -719,7 +721,11 @@ if (jsonMatch) {
 digest += `\n\n<!-- HOT: ${h.code} ${h.name} -->`;
 const watchMarkers = (facts.watch || []).map((w) => `${w.code} ${w.name}`).join(' | ');
 if (watchMarkers) digest += `\n<!-- WATCH: ${watchMarkers} -->`;
-for (const p of preds.slice(0, 6)) {
+const predMap = new Map();
+for (const p of preds) {
+  if (!predMap.has(String(p.code))) predMap.set(String(p.code), p);
+}
+for (const p of [...predMap.values()].slice(0, 10)) {
   digest += `\n<!-- PRED: ${p.code} ${p.name} ${p.direction} ${Number(p.low) || 0} ${Number(p.high) || 0} ${fileDate} -->`;
 }
 
