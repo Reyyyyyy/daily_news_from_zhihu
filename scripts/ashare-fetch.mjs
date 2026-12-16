@@ -377,6 +377,22 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
     console.log('新浪快讯失败：' + e.message);
   }
 
+  if (!collected.length && process.env.NEWS_PROXY_URL) {
+    try {
+      const r = await fetch(`${process.env.NEWS_PROXY_URL}?token=${process.env.NEWS_PROXY_TOKEN || ''}`, {
+        headers: { 'User-Agent': UA },
+        signal: AbortSignal.timeout(25000),
+      });
+      const j = await r.json();
+      for (const n of j.items || []) {
+        collected.push({ time: n.time || '', text: strip(n.text || ''), stocks: n.stocks || [] });
+      }
+      if (collected.length) sources.push('代理');
+    } catch (e) {
+      console.log('新闻代理失败：' + e.message);
+    }
+  }
+
   const seen = new Set();
   const news = [];
   for (const item of collected) {
