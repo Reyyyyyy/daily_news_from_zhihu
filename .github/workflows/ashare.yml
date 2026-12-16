@@ -27,6 +27,8 @@ jobs:
       LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
       PUSH_PROVIDER: pushplus
       PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+      NEWS_PROXY_URL: 'https://ashare-cron.2483278452.workers.dev/news'
+      NEWS_PROXY_TOKEN: 'a1b2c3d4e5f60718293a4b5c6d7e8f90'
       FORCE: ${{ inputs.force && '1' || '' }}
     steps:
       - uses: actions/checkout@v4
