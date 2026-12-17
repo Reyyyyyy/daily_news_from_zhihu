@@ -219,7 +219,12 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
     turnover: q.turnover,
   };
 
-  const kJson = await getJson(`https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${sid},day,,,800,qfq`);
+  let kJson = { data: {} };
+  try {
+    kJson = await getJson(`https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${sid},day,,,800,qfq`);
+  } catch (e) {
+    console.log('K线获取失败：' + e.message);
+  }
   const kNode = kJson.data?.[sid] || {};
   const rawK = kNode.qfqday || kNode.day || [];
   const klines = rawK.map((a) => ({ date: a[0], open: +a[1], close: +a[2], high: +a[3], low: +a[4], volume: +a[5] }));
