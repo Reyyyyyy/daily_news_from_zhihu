@@ -451,6 +451,132 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
     console.log(`非交易日：最新数据 ${tradeDateStr}，今天 ${todayCN}，跳过`);
   }
 
+  // ---------- 资金流向：同花顺行业/概念/个股资金流 ----------
+  async function thsFlow(type) {
+    let html = '';
+    try {
+      html = await getText(`https://data.10jqka.com.cn/funds/${type}/`, {
+        gbk: true,
+        headers: { Referer: 'https://data.10jqka.com.cn/' },
+      });
+      if (!html || html.length < 2000) throw new Error('empty');
+    } catch (e) {
+      if (process.env.NEWS_PROXY_URL) {
+        try {
+          const proxy = process.env.NEWS_PROXY_URL.replace(/\/news$/, '/thsflow');
+          const j = await getJson(`${proxy}?token=${process.env.NEWS_PROXY_TOKEN || ''}&type=${type}`);
+          html = j.html || '';
+        } catch (e2) {
+          console.log('资金流代理失败：' + e2.message);
+        }
+      }
+    }
+    return [...html.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)]
+      .map((m) =>
+        [...m[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((x) =>
+          x[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+        )
+      )
+      .filter((r) => r.length >= 9 && /^\d+$/.test(r[0] || ''));
+  }
+
+  let fundFlow = { available: false };
+  try {
+    const hyRows = await thsFlow('hyzjl');
+    const gnRows = await thsFlow('gnzjl');
+    const mapRow = (r) => ({
+      name: r[1],
+      pct: r[3],
+      inflow: parseFloat(r[4]),
+      outflow: parseFloat(r[5]),
+      net: parseFloat(r[6]),
+      leader: r[8],
+      leaderPct: r[9],
+    });
+    const industriesFlow = hyRows.map(mapRow).filter((x) => x.name && Number.isFinite(x.net));
+    const conceptsFlow = gnRows.map(mapRow).filter((x) => x.name && Number.isFinite(x.net));
+    const focusKw = ['半导体', '存储', 'AI', '人工智能', '光通信', '光模块', '通信', '机器人', '算力', '芯片', '消费电子', '计算机', '光学光电子'];
+    const seenF = new Set();
+    const focus = [];
+    for (const f of [...industriesFlow, ...conceptsFlow]) {
+      if (!focusKw.some((k) => f.name.includes(k))) continue;
+      if (seenF.has(f.name)) continue;
+      seenF.add(f.name);
+      focus.push(f);
+    }
+    const sorted = [...industriesFlow].sort((a, b) => b.net - a.net);
+    fundFlow = {
+      available: industriesFlow.length > 0,
+      marketNetYi: +industriesFlow.reduce((a, b) => a + (b.net || 0), 0).toFixed(1),
+      topInflow: sorted.slice(0, 5),
+      topOutflow: sorted.slice(-5).reverse(),
+      focus: focus.sort((a, b) => b.net - a.net).slice(0, 10),
+      industries: industriesFlow,
+    };
+  } catch (e) {
+    console.log('资金流获取失败：' + e.message);
+  }
+
+  // 个股资金流（同花顺个股资金流榜单）
+  try {
+    const ggRows = await thsFlow('ggzjl');
+    const parseAmt = (s) => {
+      if (!s) return 0;
+      let v = parseFloat(String(s).replace(/,/g, ''));
+      if (!Number.isFinite(v)) return 0;
+      if (String(s).includes('万')) v = v / 10000;
+      return v;
+    };
+    const list = ggRows
+      .map((r) => ({
+        code: r[1],
+        name: r[2],
+        pct: r[4],
+        net: parseAmt(r[8]),
+      }))
+      .filter((x) => /^\d{6}$/.test(x.code || ''));
+    list.sort((a, b) => b.net - a.net);
+    fundFlow.stockInflow = list.slice(0, 5);
+    fundFlow.stockOutflow = list.slice(-5).reverse();
+  } catch (e) {
+    console.log('个股资金流失败：' + e.message);
+  }
+
+  // 保存当日资金流快照，供 5 日 / 20 日持续性统计
+  if (fundFlow.available && tradeDateStr) {
+    await mkdir('archive/flow', { recursive: true });
+    await writeFile(
+      `archive/flow/${tradeDateStr}.json`,
+      JSON.stringify({
+        date: tradeDateStr,
+        industries: (fundFlow.industries || []).map((x) => ({ name: x.name, net: x.net })),
+      }),
+      'utf8'
+    );
+  }
+
+  // 5 日 / 20 日累计
+  try {
+    const files = (await readdir('archive/flow'))
+      .filter((f) => /^\d{4}-\d{2}-\d{2}\.json$/.test(f))
+      .sort()
+      .slice(-20);
+    const history = [];
+    for (const f of files) history.push(JSON.parse(await readFile(`archive/flow/${f}`, 'utf8')));
+    const sums = {};
+    const names = new Set((history[history.length - 1]?.industries || []).map((x) => x.name));
+    for (const name of names) {
+      const sum = (days) =>
+        history
+          .slice(-days)
+          .reduce((a, h) => a + ((h.industries || []).find((x) => x.name === name)?.net || 0), 0);
+      sums[name] = { d5: +sum(5).toFixed(1), d20: +sum(20).toFixed(1) };
+    }
+    fundFlow.persistence = { days: history.length, sums };
+  } catch {
+    fundFlow.persistence = null;
+  }
+
   const facts = {
     generatedAt: new Date().toISOString(),
     tradeDate: tradeDateStr,
@@ -469,6 +595,7 @@ const yiFromWan = (wan) => (Number.isFinite(wan) ? Math.round((wan / 10000) * 10
     gainers,
     turnover,
     hotStock: { ...hot, quote, technical, financials, business, reports, moneyFlow },
+    fundFlow,
     watch,
   };
 
