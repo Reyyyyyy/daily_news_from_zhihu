@@ -190,7 +190,7 @@ async function buildTracking() {
     }
   }
 
-  const ordered = [...picks.values()].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 5);
+  const ordered = [...picks.values()].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 4);
   const list = [];
   for (const p of ordered) {
     try {
@@ -381,6 +381,24 @@ const newsText = [
   ...(facts.news || []).map((n) => `[${n.time}] ${n.text}`),
 ].join('\n') || '数据不足（新闻接口未返回）';
 
+const ff = facts.fundFlow || {};
+const flowDataText = ff.available
+  ? [
+      `全市场主力净流入（行业汇总）：${ff.marketNetYi} 亿`,
+      `行业净流入前5：${(ff.topInflow || []).map((x) => `${x.name} ${x.net}亿(${x.pct})`).join('、')}`,
+      `行业净流出前5：${(ff.topOutflow || []).map((x) => `${x.name} ${x.net}亿(${x.pct})`).join('、')}`,
+      `重点板块：${(ff.focus || [])
+        .map(
+          (x) =>
+            `${x.name} 今日${x.net}亿（5日${ff.persistence?.sums?.[x.name]?.d5 ?? '—'} / 20日${ff.persistence?.sums?.[x.name]?.d20 ?? '—'}）`
+        )
+        .join('、')}`,
+      `个股净流入前5：${(ff.stockInflow || []).map((x) => `${x.name}(${x.code}) ${x.net}亿`).join('、')}`,
+      `个股净流出前5：${(ff.stockOutflow || []).map((x) => `${x.name}(${x.code}) ${x.net}亿`).join('、')}`,
+      `历史数据天数：${ff.persistence?.days ?? 0}（5日/20日为已积累天数内的累计）`,
+    ].join('\n')
+  : '';
+
 const SYSTEM = [
   '你是一名严谨的 A 股研究分析师，按固定模板输出《A股投资分析报告》。',
   '硬性规则：',
@@ -435,6 +453,9 @@ ${indexLines}
 
 【行业宽度】${breadthText}
 
+【资金流向】
+${flowDataText || '—'}
+
 【领涨行业】
 ${sectorLines}
 
@@ -466,7 +487,7 @@ ${trackingText}
 ${reviewText}
 命中统计：${reviewHits}/${reviewTotal}
 
-请严格按下面模板输出（Markdown，总字数 3500~4500，严格不超过 5000 字；删掉套话和重复内容，突出重点）：
+请严格按下面模板输出（Markdown，总字数 3000~3800，严格不超过 5000 字；删掉套话和重复内容，突出重点）：
 # A股投资分析报告
 
 **分析日期：** ${facts.tradeDate}
@@ -527,7 +548,15 @@ ${zeroSection}# 第一阶段：市场机会分析
 
 **估值：** PE/PB、近3年价格分位；行业对比（没有写 —）；合理区间（模型测算）。
 
-## 六、投资策略与风险
+## 六、资金流向分析
+
+**核心结论：** 一句话：钱主要流向哪些行业、哪些还在流出、最值得关注的机会。
+
+- 市场资金：全市场主力净流入 X 亿（行业汇总口径）；净流入前 3 行业、净流出前 3 行业
+- 重点板块（AI/半导体/存储/光通信/机器人）：今日净额 + 5日/20日累计
+- 个股联动：净流入前 3、净流出前 3
+
+## 七、投资策略与风险
 
 **核心结论：** 现在能不能买。
 
@@ -537,7 +566,7 @@ ${zeroSection}# 第一阶段：市场机会分析
 
 # 第三阶段：历史热门公司跟踪
 
-## 七、过去7天热门公司跟踪与复盘
+## 八、过去7天热门公司跟踪与复盘
 
 **核心结论：** 一句话说清跟踪股整体表现。
 
@@ -551,7 +580,7 @@ ${zeroSection}# 第一阶段：市场机会分析
 
 **预测复盘：** 命中率 X/Y；2 条经验（哪些判断对、哪些错、下次怎么改）。
 
-# 八、最终投资结论
+# 九、最终投资结论
 
 | 维度 | 判断 |
 |---|---|
